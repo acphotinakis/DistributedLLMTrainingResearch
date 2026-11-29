@@ -8,6 +8,7 @@
 \usepackage{amsfonts}
 \usepackage{eqparbox}
 \usepackage{epsfig}
+\usepackage{tikz}
 \usepackage{color}
 \usepackage{times}
 \usepackage{float}
@@ -25,6 +26,8 @@
 \usepackage{tabularx}
 \usepackage{array}
 \usepackage{comment}
+
+\usetikzlibrary{positioning, fit, backgrounds, arrows.meta}
 
 \begin{document}
 
@@ -162,7 +165,7 @@ Increasing the microbatch count $V$ relative to $PP$ amortizes the bubble fracti
 This fundamental trade-off demonstrates why individual parallelism strategies fail to scale past physical memory and network limits in isolation, necessitating a structured taxonomy of multi-dimensional parallelism, detailed in Section~\ref{sec:parallelism_taxonomy}.
 
 
-\section{Review of Parallelization \& Coordination Methods}\label{sec:parallelism_taxonomy}
+\section{Review of Parallelization Methods}\label{sec:parallelism_taxonomy}
 
 \subsection{Foundational 5D Parallelism Taxonomy}
 To move past the Memory-Compute Wall, modern distributed frameworks partition model computation graphs along 5 axes ($DP \times TP \times PP \times SP \times EP$).
@@ -171,7 +174,7 @@ To move past the Memory-Compute Wall, modern distributed frameworks partition mo
 Data Parallelism replicates tensors across parallel worker ranks while splitting the global input batch. Gradients are aggregated globally via AllReduce or shared via zero-redundancy optimizer state partitioning prior to parameter updates.
 
 \subsubsection{Tensor Parallelism (TP)}
-Tensor Parallelism partitions intra-layer weight matrices within individual Transformer layers. For example, Megatron-LM column-parallel linear projections for Attention input $W_{QKV}$ / FFN gate projections, and row-parallel linear projections for Attention output $W_{O}$ / FFN down projections. TP partitions linear weight tensors across parallel Tensor Cores, requiring AllReduce or AllGather operations in both forward and backward passes for every Transformer layer. Due to high message frequency and strict latency sensitivity, TP is restricted to high-speed intra-node interconnects (e.g., NVLink/NVSwitch).
+Tensor Parallelism partitions intra-layer weight matrices within individual Transformer layers. In Megatron-LM, column-parallel linear projections partition Attention input $W_{QKV}$ and FFN gate projections, alongside row-parallel linear projections for Attention output $W_{O}$ and FFN down projections. TP partitions linear weight tensors across parallel Tensor Cores, requiring AllReduce or AllGather operations in both forward and backward passes for every Transformer layer. Due to high message frequency and strict latency sensitivity, TP is restricted to high-speed intra-node interconnects (e.g., NVLink/NVSwitch).
 
 \subsubsection{Pipeline Parallelism (PP)}
 Pipeline Parallelism partitions sequential layers of a Transformer graph across a linear chain of accelerator stages. Intermediate activation tensors at stage boundaries are passed downstream via point-to-point (P2P) transfers, while activation gradients flow upstream during backpropagation. PP minimizes local parameter memory requirements, but introduces pipeline execution bubbles.
@@ -189,37 +192,37 @@ Expert Parallelism partitions sparse Mixture-of-Experts layers by distributing s
     \renewcommand{\arraystretch}{1.35}
     \begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}p{0.18\textwidth} >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X}
         \toprule
-        \textbf{Parallelism Axis}                                                              & \textbf{Partitioned Tensors} & \textbf{Communicated Data \& Collectives} & \textbf{Primary Bottleneck} & \textbf{Optimal Hardware Domain} \\
+        \textbf{Parallelism Axis}                                                                         & \textbf{Partitioned Tensors} & \textbf{Communicated Data \& Collectives} & \textbf{Primary Bottleneck} & \textbf{Optimal Hardware Domain} \\
         \midrule
-        \textbf{Data Parallelism (DP)}                                                         &
-        Global Input Batch ($B$)                                                               &
-        Parameter Gradients ($\nabla W$) via \texttt{AllReduce} / \texttt{ReduceScatter}       &
-        Inter-Node Network Bandwidth                                                           &
-        Inter-Node (InfiniBand / RoCEv2)                                                                                                                                                                                                   \\
+        \textbf{Data Parallelism (DP)}                                                                    &
+        Global Input Batch ($B$)                                                                          &
+        Parameter Gradients ($\nabla W$) via \texttt{AllReduce} / \texttt{ReduceScatter}                  &
+        Inter-Node Network Bandwidth                                                                      &
+        Inter-Node (InfiniBand / RoCEv2)                                                                                                                                                                                                              \\
         \midrule
-        \textbf{Tensor Parallelism (TP)}                                                       &
-        Intra-Layer Weights ($W_{\text{QKV}}, W_{\text{FFN}}$)                                 &
-        Forward/Backward Layer Activations ($A, \nabla A$) via \texttt{AllReduce}              &
-        Interconnect Latency \& Serialization Delay                                            &
-        Intra-Node (NVLink / NVSwitch)                                                                                                                                                                                                     \\
+        \textbf{Tensor Parallelism (TP)}                                                                  &
+        Intra-Layer Weights ($W_{\text{QKV}}, W_{\text{FFN}}$)                                            &
+        Forward/Backward Layer Activations ($A, \nabla A$) via \texttt{AllReduce}                         &
+        Interconnect Latency \& Serialization Delay                                                       &
+        Intra-Node (NVLink / NVSwitch)                                                                                                                                                                                                                \\
         \midrule
-        \textbf{Pipeline Parallelism (PP)}                                                     &
-        Layer Sub-Graphs ($L / PP$)                                                            &
-        Boundary Activation Tensors via Point-to-Point (P2P)                                   &
-        Pipeline Bubble Ratio ($F_{\text{bubble}}$)                                            &
-        Inter-Node / Inter-Rack Links                                                                                                                                                                                                      \\
+        \textbf{Pipeline Parallelism (PP)}                                                                &
+        Layer Sub-Graphs ($L / PP$)                                                                       &
+        Boundary Activation Tensors via Point-to-Point (P2P)                                              &
+        Pipeline Bubble Ratio ($F_{\text{bubble}}$)                                                       &
+        Inter-Node / Inter-Rack Links                                                                                                                                                                                                                 \\
         \midrule
-        \textbf{Sequence Parallelism (SP)}                                                     &
-        LayerNorm/Dropout \& Sequence Chunks ($S / SP$)                                        &
-        Activation Chunks via \texttt{ReduceScatter}/\texttt{AllGather} or \texttt{All-to-All} &
-        Attention KV-Cache Exchange Bandwidth                                                  &
-        Intra-Node \& Inter-Node Fabrics                                                                                                                                                                                                   \\
+        \textbf{Sequence Parallelism (SP)}                                                                &
+        LayerNorm/Dropout \& Sequence Chunks ($S / SP$)                                                   &
+        Activation Chunks via \texttt{ReduceScatter}/\allowbreak\texttt{AllGather} or \texttt{All-to-All} &
+        Attention KV-Cache Exchange Bandwidth                                                             &
+        Intra-Node \& Inter-Node Fabrics                                                                                                                                                                                                              \\
         \midrule
-        \textbf{Expert Parallelism (EP)}                                                       &
-        MoE Expert Sub-Networks ($E / EP$)                                                     &
-        Dynamic Token Vectors via \texttt{All-to-All} Dispatches \& Gathers                    &
-        Dynamic Routing Imbalance \& \texttt{All-to-All} Latency                               &
-        Intra-Node \& Fast Inter-Node Fabric                                                                                                                                                                                               \\
+        \textbf{Expert Parallelism (EP)}                                                                  &
+        MoE Expert Sub-Networks ($E / EP$)                                                                &
+        Dynamic Token Vectors via \texttt{All-to-All} Dispatches \& Gathers                               &
+        Dynamic Routing Imbalance \& \texttt{All-to-All} Latency                                          &
+        Intra-Node \& Fast Inter-Node Fabric                                                                                                                                                                                                          \\
         \bottomrule
     \end{tabularx}
 \end{table}
@@ -253,27 +256,86 @@ Because individual parallelism axes encounter physical execution boundaries at s
 
 \begin{figure}[htbp]
     \centering
-    \small
-    \begin{verbatim}
-+------------------------------------------------------------------------------------+
-|                   HARDWARE-TO-RANK TOPOLOGICAL MAPPING (8-GPU EXAMPLE)             |
-|                                                                                    |
-|  NODE 0 (Host 1)                                                                   |
-|  +--------------------------------------+  +-------------------------------------+ |
-|  | Socket 0 (Intra-Node NVLink Fabric)  |  | Socket 1 (Intra-Node NVLink Fabric) | |
-|  | GPU 0: Rank 0 [DP=0, PP=0, TP=0]     |  | GPU 2: Rank 2 [DP=0, PP=1, TP=0]    | |
-|  | GPU 1: Rank 1 [DP=0, PP=0, TP=1]     |  | GPU 3: Rank 3 [DP=0, PP=1, TP=1]    | |
-|  +--------------------------------------+  +-------------------------------------+ |
-|                     ||          (Intra-Node P2P Boundary)          ||              |
-|                     \/                                             \/              |
-|  NODE 1 (Host 2 - Inter-Node InfiniBand / RoCE Data-Parallel Fabric)               |
-|  +--------------------------------------+  +-------------------------------------+ |
-|  | Socket 0 (Intra-Node NVLink Fabric)  |  | Socket 1 (Intra-Node NVLink Fabric) | |
-|  | GPU 4: Rank 4 [DP=1, PP=0, TP=0]     |  | GPU 6: Rank 6 [DP=1, PP=1, TP=0]    | |
-|  | GPU 5: Rank 5 [DP=1, PP=0, TP=1]     |  | GPU 7: Rank 7 [DP=1, PP=1, TP=1]    | |
-|  +--------------------------------------+  +-------------------------------------+ |
-+------------------------------------------------------------------------------------+
-\end{verbatim}
+    \begin{tikzpicture}[
+            font=\sffamily\footnotesize,
+            >=Stealth,
+            gpu/.style={
+                    draw=black!65, fill=white, rounded corners=2pt,
+                    minimum width=3.1cm, minimum height=0.68cm,
+                    align=center, inner sep=3pt
+                },
+            socket/.style={
+                    draw=black!35, fill=black!3, rounded corners=3pt,
+                    inner sep=6pt
+                },
+            nodebox/.style={
+                    draw=black!55, fill=white, rounded corners=4pt,
+                    inner sep=8pt, line width=0.7pt
+                },
+            tp_link/.style={<->, line width=1.2pt, color=red!70!black},
+            pp_link/.style={->, line width=1.2pt, color=teal!75!black},
+            dp_link/.style={<->, dashed, line width=1.1pt, color=orange!80!black}
+        ]
+
+        % ================= NODE 0 =================
+        \node[gpu] (g0) at (0, 0) {\textbf{GPU 0} (Rank 0)\\\scriptsize\texttt{[DP=0, PP=0, TP=0]}};
+        \node[gpu, below=0.55cm of g0] (g1) {\textbf{GPU 1} (Rank 1)\\\scriptsize\texttt{[DP=0, PP=0, TP=1]}};
+
+        % Increased horizontal spacing from 1.3cm to 1.9cm so "PP (P2P)" fits cleanly
+        \node[gpu, right=1.9cm of g0] (g2) {\textbf{GPU 2} (Rank 2)\\\scriptsize\texttt{[DP=0, PP=1, TP=0]}};
+        \node[gpu, below=0.55cm of g2] (g3) {\textbf{GPU 3} (Rank 3)\\\scriptsize\texttt{[DP=0, PP=1, TP=1]}};
+
+        % Node 0 Sockets & Host Box
+        \begin{scope}[on background layer]
+            % 1. Create sockets and name their labels so 'fit' can include them
+            \node[socket, fit=(g0)(g1), label={[name=s00lbl, font=\sffamily\scriptsize\bfseries, text=black!75]above:Socket 0 (NVLink)}] (s00) {};
+            \node[socket, fit=(g2)(g3), label={[name=s01lbl, font=\sffamily\scriptsize\bfseries, text=black!75]above:Socket 1 (NVLink)}] (s01) {};
+        \end{scope}
+        % Draw nodebox behind the sockets by using a lower layer or fill=none
+        \begin{scope}[on background layer]
+            \node[nodebox, fill=none, fit=(s00)(s01)(s00lbl)(s01lbl), label={[name=n0lbl, font=\sffamily\footnotesize\bfseries]above:Node 0 (Host 1)}] (node0) {};
+        \end{scope}
+
+        % ================= NODE 1 =================
+        % Increased vertical spacing from 2.35cm to 2.85cm to clear Node 1's top label
+        \node[gpu, below=2.85cm of g1] (g4) {\textbf{GPU 4} (Rank 4)\\\scriptsize\texttt{[DP=1, PP=0, TP=0]}};
+        \node[gpu, below=0.55cm of g4] (g5) {\textbf{GPU 5} (Rank 5)\\\scriptsize\texttt{[DP=1, PP=0, TP=1]}};
+
+        \node[gpu, right=1.9cm of g4] (g6) {\textbf{GPU 6} (Rank 6)\\\scriptsize\texttt{[DP=1, PP=1, TP=0]}};
+        \node[gpu, below=0.55cm of g6] (g7) {\textbf{GPU 7} (Rank 7)\\\scriptsize\texttt{[DP=1, PP=1, TP=1]}};
+
+        % Node 1 Sockets & Host Box
+        \begin{scope}[on background layer]
+            \node[socket, fit=(g4)(g5), label={[name=s10lbl, font=\sffamily\scriptsize\bfseries, text=black!75]above:Socket 0 (NVLink)}] (s10) {};
+            \node[socket, fit=(g6)(g7), label={[name=s11lbl, font=\sffamily\scriptsize\bfseries, text=black!75]above:Socket 1 (NVLink)}] (s11) {};
+            \node[nodebox, fill=none, fit=(s10)(s11)(s10lbl)(s11lbl), label={[name=n1lbl, font=\sffamily\footnotesize\bfseries]above:Node 1 (Host 2)}] (node1) {};
+        \end{scope}
+
+        % ================= INTERCONNECTS =================
+        % TP (Intra-socket NVLink)
+        \draw[tp_link] (g0.south) -- node[right, font=\scriptsize\sffamily, text=red!70!black] {TP} (g1.north);
+        \draw[tp_link] (g2.south) -- node[right, font=\scriptsize\sffamily, text=red!70!black] {TP} (g3.north);
+        \draw[tp_link] (g4.south) -- node[right, font=\scriptsize\sffamily, text=red!70!black] {TP} (g5.north);
+        \draw[tp_link] (g6.south) -- node[right, font=\scriptsize\sffamily, text=red!70!black] {TP} (g7.north);
+
+        % PP (Inter-socket P2P)
+        \draw[pp_link] (g0.east) -- node[above, font=\scriptsize\sffamily, text=teal!75!black] {PP (P2P)} (g2.west);
+        \draw[pp_link] (g1.east) -- node[above, font=\scriptsize\sffamily, text=teal!75!black] {PP (P2P)} (g3.west);
+        \draw[pp_link] (g4.east) -- node[above, font=\scriptsize\sffamily, text=teal!75!black] {PP (P2P)} (g6.west);
+        \draw[pp_link] (g5.east) -- node[above, font=\scriptsize\sffamily, text=teal!75!black] {PP (P2P)} (g7.west);
+
+        % DP (Inter-node InfiniBand / RoCE) - anchored to n1lbl.north so arrows stop cleanly above the label
+        \draw[dp_link] (node0.south -| s00.center) -- node[left, font=\scriptsize\sffamily, text=orange!80!black, align=right] {DP AllReduce\\(InfiniBand / RoCE)} (n1lbl.north -| s10.center);
+        \draw[dp_link] (node0.south -| s01.center) -- node[right, font=\scriptsize\sffamily, text=orange!80!black, align=left] {DP AllReduce\\(InfiniBand / RoCE)} (n1lbl.north -| s11.center);
+
+        % ================= LEGEND =================
+        \matrix[below=0.4cm of node1, draw=black!25, fill=black!2, rounded corners=2pt, inner sep=5pt, column sep=4pt, font=\scriptsize\sffamily] (legend) {
+            \draw[tp_link] (0,0.08) -- (0.45,0.08); & \node[inner sep=0pt]{\textbf{TP:} Intra-Socket NVLink ($\ge 300$\,GB/s)}; & [8pt]
+            \draw[pp_link] (0,0.08) -- (0.45,0.08); & \node[inner sep=0pt]{\textbf{PP:} Inter-Socket P2P};                      & [8pt]
+            \draw[dp_link] (0,0.08) -- (0.45,0.08); & \node[inner sep=0pt]{\textbf{DP:} Inter-Node Fabric};                             \\
+        };
+
+    \end{tikzpicture}
     \caption{Hardware-to-rank topological mapping across an 8-GPU, two-node cluster ($2\,\text{DP} \times 2\,\text{PP} \times 2\,\text{TP}$).}
     \label{fig:topology_mapping}
 \end{figure}
@@ -313,7 +375,7 @@ As distributed training evolved from early deep learning implementations to mode
         \midrule
         \textbf{Hardware Interconnect Affinity}                                                                                     &
         Optimized for commodity client-server Ethernet topologies.                                                                  &
-        Optimized for high-speed peer-to-peer fabrics (NVLink, NVSwitch, InfiniBand Fat-Trees)~\cite{duan2024efficienttraininglargelanguage, ZENG2025100174}.                                                                                             \\
+        Optimized for high-speed peer-to-peer fabrics (NVLink, NVSwitch, InfiniBand Fat-Trees)~\cite{duan2024efficienttraininglargelanguage, ZENG2025100174}.                                                                                               \\
         \bottomrule
     \end{tabularx}
 \end{table}
@@ -389,7 +451,7 @@ To hide communication latency behind compute execution, modern frameworks implem
 
 This taxonomy provides the analytical foundation for evaluating specialized execution frameworks such as PGCS and Mist in Section~\ref{sec:methodologies}.
 
-\section{Deep Dives into Cutting-Edge Systems \& Methodologies}
+\section{Summaries of Techniques/Methodologies}
 \label{sec:methodologies}
 
 \subsection{Parallel Gradient Computation and Synchronization (PGCS)}
@@ -429,7 +491,7 @@ PGCS introduces a specialized distributed execution model engineered for cross-d
         \textbf{Simulated 10T-Token Scale-Out Benchmark} (Batch size $10^7$ tokens)                                            &
         Arbitrary Multi-DC WAN Topology (500\,Gbps -- 1\,Tbps dynamic links)                                                   &
         Cuts total training time from 3,213 days (PS), 1,049 days (Ring), and 632 days (Tree) down to \textbf{435 days}.       &
-        \textbf{86.46\%} speedup over PS, \textbf{58.53\%} over Ring \texttt{AllReduce}, and \textbf{31.17\%} over Aggregation Tree~\cite{ParallelGradientComputationandSynchronization}.                                                                                                   \\
+        \textbf{86.46\%} speedup over PS, \textbf{58.53\%} over Ring \texttt{AllReduce}, and \textbf{31.17\%} over Aggregation Tree~\cite{ParallelGradientComputationandSynchronization}.                                                       \\
         \bottomrule
     \end{tabularx}
 \end{table}
@@ -562,7 +624,7 @@ Let $|W|$ denote the total parameter footprint of the model in bytes.
                     \[
                         \Phi_{\text{ZeRO-3, Backward Param Gather}} = \left(\frac{DP - 1}{DP}\right) \cdot |W| \approx 1 \cdot |W| \text{ bytes}
                     \]
-              \item \emph{Backward Pass Gradient Synchronization:} Computed gradients are sharded across ranks via a \texttt{ReduceScatter} operation~\cite{ZENG2025100174}:
+              \item \emph{Backward Gradient Synchronization:} Gradients are sharded across ranks via a \texttt{ReduceScatter} operation~\cite{ZENG2025100174}:
                     \[
                         \Phi_{\text{ZeRO-3, Backward Grad ReduceScatter}} = \left(\frac{DP - 1}{DP}\right) \cdot |W| \approx 1 \cdot |W| \text{ bytes}
                     \]
