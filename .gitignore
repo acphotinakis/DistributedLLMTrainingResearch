@@ -5,3 +5,11 @@ artifacts/
 paper.*
 !paper.tex
 !paper.pdf
+
+*.aux
+*.bbl
+*.blg
+*.log
+*.fls
+*.fdb*
+*.gz
