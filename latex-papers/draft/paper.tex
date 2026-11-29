@@ -45,151 +45,61 @@
 \section{Introduction}\label{sec:intro}
 
 \subsection{Production Scale Motivation \& The Memory-Compute Wall}
-Modern Large Language Model (LLM) pretraining is one of the most resource-intensive workloads in distributed systems engineering. At scale, expanding across thousands of accelerators fails to yield linear speedups. Instead, performance hits a structural bottleneck—the "Memory-Compute Wall"-governed by per-device memory limits, internal bus saturation, and inter-node network communication delays.
+Modern Large Language Model (LLM) pretraining represents one of the most resource-intensive workloads in distributed systems. Expanding training across thousands of accelerators fails to yield linear speedups due to the structural ``Memory-Compute Wall''---governed by High Bandwidth Memory (HBM) capacity, PCIe/NVLink bus limits, and inter-node network serialization delays.
 
-At modern scale, training foundation models requires thousands of interconnected accelerators executing dense matrix operations continuously for weeks or months. For example, pretraining Meta's LLaMA-3.1 405B model required approximately 30.84 million GPU hours on 16,000 NVIDIA H100 GPUs (80GB HBM3). Despite utilizing state-of-the-art hardware, production deployments achieve only 38\% to 41\% Model FLOPs Utilization. This performance demonstrates that over 60\% of theoretical peak floating-point execution capacity is lost to infrastructure overheads.
-
-The root causes of this stem from three primary systems-level execution bottlenecks:
-
-\begin{enumerate}
-    \item \textbf{Inter-Node Communication Latency \& Fabric Saturation}: Collective communication operations (i.e., AllReduce, ReduceScatter, AllGather) encounter severe serialization delays when throughput transitions from intra-node NVLink fabrics (900 GB/s bidirectional per GPU on NVSwitch architectures) to inter-node networking layers (400 Gbps NDR InfiniBand / RoCEv2 per node), which turn cross-node gradient and parameter synchronization into execution stalls.
-    \item \textbf{Pipeline Execution Bubbles}: Pipeline parallelism partitioning introduces structural idle cycles during warm-up, cool-down, and microbatch boundary synchronization phases. For a pipeline schedule with $PP$ stages and $V$ microbatches, the idle bubble overhead scales as $\frac{PP - 1}{V + PP - 1}$, which constrain accelerator saturation.
-    \item \textbf{Tail-Latency Straggler Amplification}: Across clusters exceeding 10,000 GPUs, hardware degradation-such as transient PCIe bus errors, memory channel degradation, and network packet retransmissions-forces bulk synchronous execution barriers to stall at tail latency ($p_{99.9}$) of the slowest accelerator rank.
-\end{enumerate}
-
-\begin{table}[htbp]
-    \centering
-    \caption{Production Infrastructure Benchmarks \& Efficiency Losses}
-    \label{tab:prod_benchmarks}
-    \renewcommand{\arraystretch}{1.35}
-    \begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X}
-        \toprule
-        \textbf{Deployment Parameters \& Workload}                                                                       & \textbf{System Efficiency \& Bottleneck Identifiers}                                         \\
-        \midrule
-        \textbf{Meta LLaMA-3.1 (405B Parameters)}
-        \begin{itemize}[leftmargin=1.2em, nosep, after=\vspace{2pt}]
-            \item \textbf{Hardware:} 16,000 NVIDIA H100 GPUs (80\,GB HBM3)
-            \item \textbf{Compute Budget:} $\sim$30.84M GPU Hours
-            \item \textbf{Data Footprint:} 15+ Trillion Tokens
-        \end{itemize}                                               &
-        \textbf{Realized Efficiency:} 38\% -- 41\% MFU \par\vspace{4pt}
-        \textbf{Primary Bottlenecks:} Cross-node interconnect serialization during state parameter gathers, synchronous barrier stalls, and high activation memory pressure under multi-thousand token context windows. \\
-        \midrule
-        \textbf{Standard Enterprise Baseline (7B to 22B Parameters)}
-        \begin{itemize}[leftmargin=1.2em, nosep, after=\vspace{2pt}]
-            \item \textbf{Hardware:} $32\times$ NVIDIA L4 GPUs (24\,GB PCIe Gen3) / $32\times$ A100 GPUs (40\,GB NVLink)
-            \item \textbf{Context Window:} 2,048 to 4,096 Tokens
-        \end{itemize} &
-        \textbf{Realized Efficiency:} 25\% -- 35\% MFU (without co-optimization) \par\vspace{4pt}
-        \textbf{Primary Bottlenecks:} PCIe bus bandwidth saturation during host CPU offloading, unoverlapped activation recomputation, and inter-microbatch execution timing variance.                                  \\
-        \bottomrule
-    \end{tabularx}
-\end{table}
+For example, pretraining Meta's LLaMA-3.1 405B required $\approx$30.84 million GPU hours across 16,000 NVIDIA H100 GPUs (80\,GB HBM3) over 15+ trillion tokens~\cite{duan2024efficienttraininglargelanguage}. Despite cutting-edge hardware, production deployments achieve only 38\%--41\% Model FLOPs Utilization (MFU), while unoptimized enterprise baselines (7B--22B models on 32 GPUs) achieve 25\%--35\% MFU~\cite{Zhu_2025}. Over 60\% of theoretical hardware compute is lost to three primary systems bottlenecks:
+(1)~\textbf{Inter-Node Fabric Saturation}: Collectives (\texttt{AllReduce}, \texttt{ReduceScatter}, \texttt{AllGather}) experience bandwidth drops transitioning from intra-node NVLink (900\,GB/s bidirectional per GPU) to inter-node networking (400\,Gbps InfiniBand/RoCEv2 per node), turning cross-node synchronization into major stalls;
+(2)~\textbf{Pipeline Execution Bubbles}: Partitioning Transformer layers into $PP$ stages with $V$ microbatches introduces idle cycles during warm-up and cool-down phases, scaling as $\frac{PP - 1}{V + PP - 1}$; and
+(3)~\textbf{Tail-Latency Straggler Amplification}: Across clusters exceeding 10,000 GPUs, hardware degradation (transient PCIe errors, thermal throttling, packet drops) forces synchronous barriers to stall at the $p_{99.9}$ tail latency of the slowest rank.
 
 \subsection{Iterative Mechanics of LLM Training}
-Understanding distributed system overheads requires deconstructing low-level state updates within a single training iteration of a Transformer-based LLM. Each iteration executes state transformations across three sequential operational phases:
-
-\begin{enumerate}
-    \item \textbf{Forward Execution Phase}: Input token sequences are converted into dense embeddings and propagated through stacked Transformer layers. Each layer executes Multi-Head Attention (MHA) or Grouped-Query Attention (GQA) alongside Feed-Forward Networks (FFNs) or Mixture-of-Experts (MoE) projections. Intermediate activation tensors are evaluated and saved to HBM for use in backpropagation, terminating in a scalar cross-entropy loss computation.
-    \item \textbf{Backpropagation Phase}: Gradients are derived in reverse topological order using the reverse-mode automatic differentiation chain rule. Stashed intermediate activations are consumed to compute weight gradients ($\nabla W$) and activation gradients ($\nabla A$) for upstream execution layers.
-    \item \textbf{Optimizer State Update Phase}: Parameter tensors are updated using stochastic optimization algorithms (i.e., AdamW). In mixed-precision types, the optimizer maintains primary parameter vectors $W$, first-moment estimates $m_t$, and second-moment variance estimates $v_t$ updated per step $t$: $W_{t+1} = W_t - \eta \cdot \frac{m_t}{\sqrt{v_t} + \epsilon}$  where  $\eta$ represents the learning rate schedule value and $\epsilon = 10^{-8}$ prevents numerical divergence.
-\end{enumerate}
+Understanding distributed systems overheads requires examining the low-level state transformations within a single training iteration of a Transformer-based LLM. Each iteration executes across three sequential phases:
+(1)~\textbf{Forward Execution Phase}: Input token sequences propagate through stacked Transformer layers, executing Multi-Head Attention (MHA) or Grouped-Query Attention (GQA) and Feed-Forward Networks (FFNs). Intermediate activation tensors are stored in HBM for backpropagation, terminating in a cross-entropy loss computation.
+(2)~\textbf{Backpropagation Phase}: Gradients are computed in reverse topological order via reverse-mode automatic differentiation, consuming stored intermediate activations to derive parameter weight gradients ($\nabla W$) and activation gradients ($\nabla A$) for upstream layers.
+(3)~\textbf{Optimizer Update Phase}: Parameters are updated using stochastic optimization algorithms (e.g., AdamW). In mixed-precision regimes, the optimizer tracks primary weights $W$, first-moment momentum estimates $m_t$, and second-moment variance estimates $v_t$ per step $t$: $W_{t+1} = W_t - \eta \cdot \frac{m_t}{\sqrt{v_t} + \epsilon}$, where $\eta$ is the learning rate and $\epsilon = 10^{-8}$.
 
 \subsection{Distributed Coordination \& Gradient Aggregation Mechanics} \label{subsec:distributed_coordination}
+When scaling execution across $K$ independent data-parallel workers, each replica processes a distinct microbatch $b_i$, producing divergent local gradient matrices $\mathbf{g}_i$. To guarantee mathematical equivalence to single-node Stochastic Gradient Descent (SGD), these gradients must be aggregated across all participating ranks before updating parameters.
 
-When scaling execution across $K$ independent data-parallel accelerator ranks, each replica processes a distinct microbatch $b_i$. Consequently, workers evaluate divergent local gradient matrices ($\mathbf{g}_i$) during backpropagation. To guarantee mathematical equivalence to single-node Stochastic Gradient Descent (SGD), these divergent local gradients must be aggregated across all participating ranks before updating parameters.
-
-If microbatch sizes dynamically fluctuate across heterogeneous nodes or dynamic pipeline execution schedules, unweighted gradient averaging introduces numerical optimization bias. Global parameter consensus strictly requires weighted gradient aggregation proportional to local microbatch volumes.
-
-\paragraph{Mathematical Derivation of Weighted Gradient Aggregation.}
-Let $b_i$ denote the local microbatch size processed by rank $i \in \{1, 2, \dots, K\}$, and let
-\[
-    \mathbf{g}_i = \frac{1}{b_i} \sum_{j=1}^{b_i} \nabla \mathcal{L}_j(W)
-\]
-represent the locally evaluated mean gradient matrix. The global target gradient $\mathbf{g}_{\text{global}}$ evaluated over the total aggregate batch size $B_{\text{total}} = \sum_{j=1}^{K} b_j$ is defined as:
+When local microbatch volumes vary across heterogeneous hardware or dynamic schedules, simple gradient averaging introduces numerical bias. Exact parameter consensus strictly requires weighted gradient aggregation proportional to local microbatch counts. Let $b_i$ denote the local microbatch size processed by rank $i \in \{1, \dots, K\}$, with local mean gradient $\mathbf{g}_i = \frac{1}{b_i} \sum_{j=1}^{b_i} \nabla \mathcal{L}_j(W)$. Over the total aggregate batch size $B_{\text{total}} = \sum_{j=1}^{K} b_j$, the global target gradient is rigorously formulated as:
 \begin{equation}
-    \mathbf{g}_{\text{global}} = \frac{1}{\sum_{j=1}^{K} b_j} \sum_{i=1}^{K} \sum_{j=1}^{b_i} \nabla \mathcal{L}_j(W)
-\end{equation}
-Substituting the local batch summation $\sum_{j=1}^{b_i} \nabla \mathcal{L}_j(W) = b_i \mathbf{g}_i$ into the global target expression yields the exact weighted averaging formulation:
-\begin{equation}
-    \mathbf{g}_{\text{global}} = \sum_{i=1}^{K} \left( \frac{b_i}{\sum_{j=1}^{K} b_j} \right) \mathbf{g}_i
-\end{equation} \cite{ParallelGradientComputationandSynchronization}
-
+    \mathbf{g}_{\text{global}} = \sum_{i=1}^{K} \left( \frac{b_i}{B_{\text{total}}} \right) \mathbf{g}_i \label{eq:weighted_grad}
+\end{equation}~\cite{ParallelGradientComputationandSynchronization}.
 
 \subsection{The Fundamental Three-Way Systems Trade-Off}
-Designing high-throughput distributed LLM training systems requires balancing a continuous, multi-variable tension between three fundamental performance axes:
-\begin{enumerate}
-    \item \textbf{Per-Device Memory Footprint}: The allocation of High Bandwidth Memory needed to host FP16/BF16 parameters, FP32 master optimizer states ($m_t, v_t$), parameter gradients ($\nabla W$), and saved forward activation tensors.
-    \item \textbf{Inter-Device Communication Volume}: The total transfer volume (bytes), message invocation frequency, and serialization delay of network transfers required to aggregate gradients, gather parameter shards, or pass activation boundaries.
-    \item \textbf{Accelerator Computational Utilization}: The percentage of execution time that hardware floating-point units (e.g., NVIDIA Tensor Cores) remain saturated without stalling for inter-device network barriers or memory bus offloading transfers.
-\end{enumerate}
+Designing high-throughput distributed LLM training architectures requires balancing a multi-variable tension across three fundamental performance axes:
+(1)~\textbf{Per-Device Memory Footprint}: The capacity needed to host FP16/BF16 weights ($2\Phi$), gradients ($2\Phi$), FP32 master weights and AdamW states ($12\Phi$), and peak forward activation tensors;
+(2)~\textbf{Inter-Device Communication Volume}: The total transfer volume (bytes), message invocation frequency, and serialization delay of network collectives required to exchange gradients, parameters, or activations; and
+(3)~\textbf{Accelerator Computational Utilization}: The fraction of execution time floating-point Tensor Cores remain saturated without stalling for synchronization barriers or bus memory offloading.
 
-In Pipeline Parallelism (PP), the structural execution idle time is governed by the pipeline bubble fraction $F_{\text{bubble}}$. For a 1F1B (One Forward, One Backward) execution schedule with $PP$ pipeline stages and $V$ accumulated microbatches, $F_{\text{bubble}}$ is derived as:
+For example, in Pipeline Parallelism (PP), idle bubble overhead is governed by the bubble fraction:
 \begin{equation}
-    F_{\text{bubble}} = \frac{PP - 1}{V + PP - 1}
+    F_{\text{bubble}} = \frac{PP - 1}{V + PP - 1} \label{eq:bubble_fraction}
 \end{equation}
-Increasing the microbatch count $V$ relative to $PP$ amortizes the bubble fraction toward zero ($\lim_{V \to \infty} F_{\text{bubble}} = 0$), raising computational utilization. However, expanding $V$ linearly inflates the number of active microbatches held concurrently in HBM, sharply increasing activation memory pressure.
-
-\begin{table}[htbp]
-    \centering
-    \caption{Comparative Trade-Off Matrix of Distributed Optimization Strategies}
-    \label{tab:tradeoff_matrix}
-    \renewcommand{\arraystretch}{1.4}
-    \begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}p{0.21\textwidth} >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X}
-        \toprule
-        \textbf{Optimization Strategy}                                                                                                        & \textbf{Per-Device Memory Consumption} & \textbf{Inter-Device Communication Volume} & \textbf{Pipeline Bubble Ratio ($F_{\text{bubble}}$)} \\
-        \midrule
-        \textbf{Pure Data Parallelism (DP)}                                                                                                   &
-        \textbf{High:} $O(\text{Model Size})$. Stores complete weight replicas and FP32 optimizer states on every device.                     &
-        \textbf{Moderate:} $O(\text{Model Size})$ per step via \texttt{AllReduce}.                                                            &
-        \textbf{Zero:} Continuous execution without structural stage dependencies.                                                                                                                                                                                                         \\
-        \midrule
-        \textbf{Full Tensor Parallelism (TP)}                                                                                                 &
-        \textbf{Low:} Partitions intra-layer weight matrices across $TP$ ranks.                                                               &
-        \textbf{Extremely High:} $O(\text{Activations})$ per layer via \texttt{AllReduce}/\texttt{AllGather}. Highly latency-sensitive.       &
-        \textbf{Zero:} Intra-layer execution is synchronous within a single forward/backward pass.                                                                                                                                                                                         \\
-        \midrule
-        \textbf{High Pipeline Stage Count ($PP \gg 1$)}                                                                                       &
-        \textbf{Very Low:} Partitions model layers across $PP$ sequential execution stages.                                                   &
-        \textbf{Low:} $O(\text{Boundary Activations})$ passed via point-to-point (P2P) pairs.                                                 &
-        \textbf{High:} Dependent on microbatch count $V$; bubble fraction scales as $\frac{PP-1}{V + PP - 1}$.                                                                                                                                                                             \\
-        \midrule
-        \textbf{Full ZeRO-3 State Sharding}                                                                                                   &
-        \textbf{Minimal:} $O\left(\frac{\text{Model Size}}{DP}\right)$. Shards parameters, gradients, and optimizer states across $DP$ ranks. &
-        \textbf{High:} $1.5\times$ the communication volume of standard DP due to per-layer forward/backward parameter \texttt{AllGather}.    &
-        \textbf{Zero:} No structural pipeline bubbles, but subject to memory-transfer wait states if unoverlapped.                                                                                                                                                                         \\
-        \bottomrule
-    \end{tabularx}
-\end{table}
-
-This fundamental trade-off demonstrates why individual parallelism strategies fail to scale past physical memory and network limits in isolation, necessitating a structured taxonomy of multi-dimensional parallelism, detailed in Section~\ref{sec:parallelism_taxonomy}.
+Increasing microbatch count $V$ amortizes $F_{\text{bubble}} \to 0$, boosting utilization, but linearly expands active microbatches held concurrently in memory, inducing severe activation memory pressure. This fundamental tension demonstrates why individual parallelism strategies fail to scale past physical memory and network limits in isolation, necessitating the multi-dimensional taxonomy evaluated in Section~\ref{sec:parallelism_taxonomy}.
 
 
 \section{Review of Parallelization Methods}\label{sec:parallelism_taxonomy}
 
 \subsection{Foundational 5D Parallelism Taxonomy}
-To move past the Memory-Compute Wall, modern distributed frameworks partition model computation graphs along 5 axes ($DP \times TP \times PP \times SP \times EP$).
+To move past the Memory-Compute Wall, modern distributed frameworks partition model computation graphs along 5 complementary axes ($DP \times TP \times PP \times SP \times EP$):
 
-\subsubsection{Data Parallelism (DP)}
-Data Parallelism replicates tensors across parallel worker ranks while splitting the global input batch. Gradients are aggregated globally via AllReduce or shared via zero-redundancy optimizer state partitioning prior to parameter updates.
+\textbf{Data Parallelism (DP)} replicates model tensors across worker ranks while partitioning the global input batch. Gradients are aggregated globally via \texttt{AllReduce} or sharded across devices via zero-redundancy optimizer partitioning prior to parameter updates.
 
-\subsubsection{Tensor Parallelism (TP)}
-Tensor Parallelism partitions intra-layer weight matrices within individual Transformer layers. In Megatron-LM, column-parallel linear projections partition Attention input $W_{QKV}$ and FFN gate projections, alongside row-parallel linear projections for Attention output $W_{O}$ and FFN down projections. TP partitions linear weight tensors across parallel Tensor Cores, requiring AllReduce or AllGather operations in both forward and backward passes for every Transformer layer. Due to high message frequency and strict latency sensitivity, TP is restricted to high-speed intra-node interconnects (e.g., NVLink/NVSwitch).
+\textbf{Tensor Parallelism (TP)} partitions intra-layer weight matrices within Transformer layers. Column-parallel linear projections partition Attention input $W_{QKV}$ and FFN gate projections, alongside row-parallel projections for Attention output $W_{O}$ and FFN down projections. TP requires \texttt{AllReduce} or \texttt{AllGather} operations in both forward and backward passes for every layer; due to strict latency sensitivity, TP is restricted to high-speed intra-node interconnects (e.g., NVLink).
 
-\subsubsection{Pipeline Parallelism (PP)}
-Pipeline Parallelism partitions sequential layers of a Transformer graph across a linear chain of accelerator stages. Intermediate activation tensors at stage boundaries are passed downstream via point-to-point (P2P) transfers, while activation gradients flow upstream during backpropagation. PP minimizes local parameter memory requirements, but introduces pipeline execution bubbles.
+\textbf{Pipeline Parallelism (PP)} partitions sequential Transformer layers across a linear chain of accelerator stages. Intermediate activation tensors at stage boundaries are passed downstream via point-to-point (P2P) transfers, while activation gradients flow upstream during backpropagation. PP minimizes local parameter memory but introduces pipeline execution bubbles.
 
-\subsubsection{Sequence Parallelism (SP)}
-Sequence Parallelism partitions activation memory along the token sequence dimension ($S$). In Megatron-SP, non-tensor-parallel regions (such as LayerNorm and Dropout operations) are partitioned along sequence lengths to eliminate redundant activation storage without adding extra communication overhead, reusing the AllReduce operations of TP as ReduceScatter and AllGather pairs. In long context regimes, context parallel approaches (e.g., Ring Attention, DeepSpeed-Ulysses, Context Parallel) partition the attention mechanism itself. DeepSpeed-Ulysses utilizes All-to-All collective operations to transpose sequence-partitioned activation blocks into head-partitioned blocks, enabling standard parallel attention execution before applying a reverse All-to-All transpose.
+\textbf{Sequence Parallelism (SP)} partitions activation memory along the token sequence dimension ($S$). In Megatron-SP, non-tensor-parallel regions (LayerNorm, Dropout) are partitioned across sequence lengths without extra communication overhead, reusing TP collectives as \texttt{ReduceScatter}/\texttt{AllGather} pairs. In long-context regimes, context parallel approaches (Ring Attention, DeepSpeed-Ulysses) partition the attention mechanism itself using \texttt{All-to-All} transposes between sequence and attention-head dimensions.
 
-\subsubsection{Expert Parallelism (EP)}
-Expert Parallelism partitions sparse Mixture-of-Experts layers by distributing specialized expert sub-networks across dedicated accelerator ranks. Input tokens are dynamically routed to target experts via a learned gating network. Token routing requires global All-to-All collective operations to dispatch token representations to their assigned expert ranks, followed by a secondary All-to-All collective to gather output tensors. EP capacity limits, token dropping heuristics, and specialized grouped General Matrix Multiplications (GeMMs, e.g., Megablocks, ScatterMoE) are required to manage dynamic workload imbalance.
+\textbf{Expert Parallelism (EP)} partitions sparse Mixture-of-Experts (MoE) layers across dedicated accelerator ranks. Input tokens are dynamically routed to target experts via a learned gating network. Token routing requires global \texttt{All-to-All} dispatches and gathers, necessitating token capacity limits, dropping heuristics, and grouped GeMMs (e.g., Megablocks) to mitigate dynamic workload imbalance.
 
 \begin{table}[htbp]
     \centering
+    \small
     \caption{Comparative Breakdown of 5D Parallelism Dimensions}
     \label{tab:5d_parallelism}
-    \renewcommand{\arraystretch}{1.35}
+    \renewcommand{\arraystretch}{1.15}
     \begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}p{0.18\textwidth} >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X}
         \toprule
         \textbf{Parallelism Axis}                                                                         & \textbf{Partitioned Tensors} & \textbf{Communicated Data \& Collectives} & \textbf{Primary Bottleneck} & \textbf{Optimal Hardware Domain} \\
@@ -228,226 +138,55 @@ Expert Parallelism partitions sparse Mixture-of-Experts layers by distributing s
 \end{table}
 
 \subsection{Distributed Task Distribution \& Load Balancing}\label{distributed-task-distribution-load-balancing}
+Orchestrating multi-dimensional parallelism follows a four-phase operational lifecycle:
+(1)~\textbf{Task Decomposition}: the global execution graph is decomposed across batch, sequence, layer, matrix, and expert dimensions into fine-grained microbatches and GPU kernel workloads;
+(2)~\textbf{Task Assignment}: sub-graphs, parameter shards, and expert instances are mapped to device ranks aligned with physical cluster interconnect topologies;
+(3)~\textbf{Local Computation}: accelerators execute forward and backward CUDA kernels (e.g., FlashAttention-2, fused GeMMs, LayerNorm); and
+(4)~\textbf{Result Aggregation}: boundary activations are transferred via P2P channels, parameter shards are gathered on demand, and gradients/tokens are synchronized globally via collective operations.
 
-Orchestrating multi-dimensional parallelism across industrial
-accelerator clusters follows a four-phase operational lifecycle:
-
-\begin{itemize}
-    \item \textbf{Task Decomposition:} The global execution graph is decomposed across batch, sequence, layer, intra-layer matrix, and expert dimensions into fine-grained microbatches and GPU kernel workloads.
-    \item \textbf{Task Assignment:} Sub-graphs, weight shards, and expert instances are mapped to specific device ranks aligned with physical cluster interconnect topologies.
-    \item \textbf{Local Computation:} Accelerators execute forward and backward CUDA kernels (e.g., fused FlashAttention-2, GEMMs, LayerNorm operations).
-    \item \textbf{Result Aggregation:} Boundary activations are passed via P2P transfers, parameter shards are gathered on demand, and gradients/tokens are synchronized globally via collective operations.
-\end{itemize}
-
-\textbf{Dynamic Load Balancing Under Degradation:} Heterogeneous
-hardware performance, thermal throttling, and hardware degradation
-disrupt execution symmetry. If a single accelerator rank experiences
-thermal throttling or transient PCIe bus degradation, synchronous
-barrier primitives force all participating hardware to stall at the
-latency tail of the straggler device. Dynamic load-balancing mechanisms
-mitigate these stalls by dynamically re-allocating microbatch counts,
-altering stage layer boundaries, or re-routing MoE token dispatch
-topologies away from degraded hardware.
+\textbf{Dynamic Load Balancing Under Degradation:} Heterogeneous hardware performance, thermal throttling, and hardware degradation disrupt execution symmetry. If an accelerator rank experiences thermal throttling or transient PCIe bus stalls, synchronous barriers force all participating hardware to stall at the latency tail of the straggler device. Dynamic load-balancing mechanisms mitigate these stalls by dynamically re-allocating microbatch counts, altering pipeline stage boundaries, or re-routing MoE token dispatch topologies away from degraded hardware.
 
 \subsection{Hybrid Parallelism \& Topology Matching}
 \label{subsec:hybrid-parallelism-topology-matching}
-
-Because individual parallelism axes encounter physical execution boundaries at scale, high-throughput systems deploy multi-dimensional hybrid mapping, aligning rank allocations directly with physical cluster interconnect topologies.
-
-\begin{figure}[htbp]
-    \centering
-    \begin{tikzpicture}[
-            font=\sffamily\footnotesize,
-            >=Stealth,
-            gpu/.style={
-                    draw=black!65, fill=white, rounded corners=2pt,
-                    minimum width=3.1cm, minimum height=0.68cm,
-                    align=center, inner sep=3pt
-                },
-            socket/.style={
-                    draw=black!35, fill=black!3, rounded corners=3pt,
-                    inner sep=6pt
-                },
-            nodebox/.style={
-                    draw=black!55, fill=white, rounded corners=4pt,
-                    inner sep=8pt, line width=0.7pt
-                },
-            tp_link/.style={<->, line width=1.2pt, color=red!70!black},
-            pp_link/.style={->, line width=1.2pt, color=teal!75!black},
-            dp_link/.style={<->, dashed, line width=1.1pt, color=orange!80!black}
-        ]
-
-        % ================= NODE 0 =================
-        \node[gpu] (g0) at (0, 0) {\textbf{GPU 0} (Rank 0)\\\scriptsize\texttt{[DP=0, PP=0, TP=0]}};
-        \node[gpu, below=0.55cm of g0] (g1) {\textbf{GPU 1} (Rank 1)\\\scriptsize\texttt{[DP=0, PP=0, TP=1]}};
-
-        % Increased horizontal spacing from 1.3cm to 1.9cm so "PP (P2P)" fits cleanly
-        \node[gpu, right=1.9cm of g0] (g2) {\textbf{GPU 2} (Rank 2)\\\scriptsize\texttt{[DP=0, PP=1, TP=0]}};
-        \node[gpu, below=0.55cm of g2] (g3) {\textbf{GPU 3} (Rank 3)\\\scriptsize\texttt{[DP=0, PP=1, TP=1]}};
-
-        % Node 0 Sockets & Host Box
-        \begin{scope}[on background layer]
-            % 1. Create sockets and name their labels so 'fit' can include them
-            \node[socket, fit=(g0)(g1), label={[name=s00lbl, font=\sffamily\scriptsize\bfseries, text=black!75]above:Socket 0 (NVLink)}] (s00) {};
-            \node[socket, fit=(g2)(g3), label={[name=s01lbl, font=\sffamily\scriptsize\bfseries, text=black!75]above:Socket 1 (NVLink)}] (s01) {};
-        \end{scope}
-        % Draw nodebox behind the sockets by using a lower layer or fill=none
-        \begin{scope}[on background layer]
-            \node[nodebox, fill=none, fit=(s00)(s01)(s00lbl)(s01lbl), label={[name=n0lbl, font=\sffamily\footnotesize\bfseries]above:Node 0 (Host 1)}] (node0) {};
-        \end{scope}
-
-        % ================= NODE 1 =================
-        % Increased vertical spacing from 2.35cm to 2.85cm to clear Node 1's top label
-        \node[gpu, below=2.85cm of g1] (g4) {\textbf{GPU 4} (Rank 4)\\\scriptsize\texttt{[DP=1, PP=0, TP=0]}};
-        \node[gpu, below=0.55cm of g4] (g5) {\textbf{GPU 5} (Rank 5)\\\scriptsize\texttt{[DP=1, PP=0, TP=1]}};
-
-        \node[gpu, right=1.9cm of g4] (g6) {\textbf{GPU 6} (Rank 6)\\\scriptsize\texttt{[DP=1, PP=1, TP=0]}};
-        \node[gpu, below=0.55cm of g6] (g7) {\textbf{GPU 7} (Rank 7)\\\scriptsize\texttt{[DP=1, PP=1, TP=1]}};
-
-        % Node 1 Sockets & Host Box
-        \begin{scope}[on background layer]
-            \node[socket, fit=(g4)(g5), label={[name=s10lbl, font=\sffamily\scriptsize\bfseries, text=black!75]above:Socket 0 (NVLink)}] (s10) {};
-            \node[socket, fit=(g6)(g7), label={[name=s11lbl, font=\sffamily\scriptsize\bfseries, text=black!75]above:Socket 1 (NVLink)}] (s11) {};
-            \node[nodebox, fill=none, fit=(s10)(s11)(s10lbl)(s11lbl), label={[name=n1lbl, font=\sffamily\footnotesize\bfseries]above:Node 1 (Host 2)}] (node1) {};
-        \end{scope}
-
-        % ================= INTERCONNECTS =================
-        % TP (Intra-socket NVLink)
-        \draw[tp_link] (g0.south) -- node[right, font=\scriptsize\sffamily, text=red!70!black] {TP} (g1.north);
-        \draw[tp_link] (g2.south) -- node[right, font=\scriptsize\sffamily, text=red!70!black] {TP} (g3.north);
-        \draw[tp_link] (g4.south) -- node[right, font=\scriptsize\sffamily, text=red!70!black] {TP} (g5.north);
-        \draw[tp_link] (g6.south) -- node[right, font=\scriptsize\sffamily, text=red!70!black] {TP} (g7.north);
-
-        % PP (Inter-socket P2P)
-        \draw[pp_link] (g0.east) -- node[above, font=\scriptsize\sffamily, text=teal!75!black] {PP (P2P)} (g2.west);
-        \draw[pp_link] (g1.east) -- node[above, font=\scriptsize\sffamily, text=teal!75!black] {PP (P2P)} (g3.west);
-        \draw[pp_link] (g4.east) -- node[above, font=\scriptsize\sffamily, text=teal!75!black] {PP (P2P)} (g6.west);
-        \draw[pp_link] (g5.east) -- node[above, font=\scriptsize\sffamily, text=teal!75!black] {PP (P2P)} (g7.west);
-
-        % DP (Inter-node InfiniBand / RoCE) - anchored to n1lbl.north so arrows stop cleanly above the label
-        \draw[dp_link] (node0.south -| s00.center) -- node[left, font=\scriptsize\sffamily, text=orange!80!black, align=right] {DP AllReduce\\(InfiniBand / RoCE)} (n1lbl.north -| s10.center);
-        \draw[dp_link] (node0.south -| s01.center) -- node[right, font=\scriptsize\sffamily, text=orange!80!black, align=left] {DP AllReduce\\(InfiniBand / RoCE)} (n1lbl.north -| s11.center);
-
-        % ================= LEGEND =================
-        \matrix[below=0.4cm of node1, draw=black!25, fill=black!2, rounded corners=2pt, inner sep=5pt, column sep=4pt, font=\scriptsize\sffamily] (legend) {
-            \draw[tp_link] (0,0.08) -- (0.45,0.08); & \node[inner sep=0pt]{\textbf{TP:} Intra-Socket NVLink ($\ge 300$\,GB/s)}; & [8pt]
-            \draw[pp_link] (0,0.08) -- (0.45,0.08); & \node[inner sep=0pt]{\textbf{PP:} Inter-Socket P2P};                      & [8pt]
-            \draw[dp_link] (0,0.08) -- (0.45,0.08); & \node[inner sep=0pt]{\textbf{DP:} Inter-Node Fabric};                             \\
-        };
-
-    \end{tikzpicture}
-    \caption{Hardware-to-rank topological mapping across an 8-GPU, two-node cluster ($2\,\text{DP} \times 2\,\text{PP} \times 2\,\text{TP}$).}
-    \label{fig:topology_mapping}
-\end{figure}
-
-\paragraph{Topological Mapping Principles.}
-\begin{enumerate}
-    \item \textbf{Intra-Socket NVLink Domain ($TP=2$):} Intra-layer tensor parallel ranks are mapped exclusively to adjacent GPU pairs connected via ultra-high-bandwidth intra-node interconnects ($\ge 300\text{ GB/s}$ to $900\text{ GB/s}$ bidirectional). High-frequency activation \texttt{AllReduce} operations are contained within the high-speed switch fabric, avoiding cross-node serialization.
-    \item \textbf{Inter-Socket / Intra-Node P2P Domain ($PP=2$):} Pipeline stage boundaries are mapped across socket boundaries within a node or across low-latency inter-rack links. Microbatch boundary activations are passed via high-speed point-to-point (P2P) transfers.
-    \item \textbf{Inter-Node Network Fabric Domain ($DP=2$):} Data parallel gradient synchronization is mapped across distinct physical server nodes connected via InfiniBand or RoCEv2 fabrics. Cross-node gradient \texttt{AllReduce} or \texttt{ReduceScatter} transfers run asynchronously, overlapping with local backpropagation compute kernels.
-\end{enumerate}
+Because individual parallelism axes encounter physical execution boundaries at scale, high-throughput systems deploy multi-dimensional hybrid mapping, aligning rank allocations directly with physical cluster interconnect tiers:
+(1)~\textbf{Intra-Socket NVLink Domain ($TP=2$)}: Intra-layer tensor parallel ranks are mapped to adjacent GPU pairs connected via ultra-high-bandwidth intra-node interconnects ($\ge 300\text{ GB/s}$ to $900\text{ GB/s}$ bidirectional), confining high-frequency activation \texttt{AllReduce} operations within the local switch fabric.
+(2)~\textbf{Inter-Socket / Intra-Node P2P Domain ($PP=2$)}: Pipeline stage boundaries are mapped across socket boundaries or low-latency inter-rack links, passing boundary activations via high-speed P2P transfers.
+(3)~\textbf{Inter-Node Network Fabric Domain ($DP=2$)}: Data parallel gradient synchronization is mapped across server nodes connected via InfiniBand or RoCEv2 fabrics, overlapping asynchronous cross-node gradient collectives with local compute kernels.
 
 \subsection{Parameter Server vs. Collective Communication Architectures}
 \label{subsec:parameter-server-vs-collective}
+As distributed training evolved from early deep learning implementations to modern GPU supercomputers, state coordination paradigms shifted from centralized parameter management to decentralized collective communication primitives~\cite{duan2024efficienttraininglargelanguage, ZENG2025100174}. Centralized Parameter Server (PS) architectures suffer from severe bandwidth asymmetry: as worker count $K$ scales, central servers experience $O(K)$ ingress/egress network saturation. Decentralized collective communication (e.g., Ring AllReduce) eliminates single-node network hotspots by organizing workers into symmetric peer-to-peer rings, achieving near-linear scaling where per-node transfer volume remains $O(1)$ relative to cluster size.
 
-As distributed training evolved from early deep learning implementations to modern GPU supercomputers, state coordination paradigms shifted from centralized parameter management to decentralized collective communication primitives~\cite{duan2024efficienttraininglargelanguage, ZENG2025100174}.
-
-\begin{table}[htbp]
-    \centering
-    \caption{Structural Comparison of Parameter Server and Collective Architectures}
-    \label{tab:ps_vs_collective}
-    \renewcommand{\arraystretch}{1.35}
-    \begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}p{0.21\textwidth} >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X}
-        \toprule
-        \textbf{Structural Dimension}                                                                                               & \textbf{Centralized Parameter Server (PS) Architecture} & \textbf{Decentralized Collective Communication (Ring/Tree)} \\
-        \midrule
-        \textbf{Network Bandwidth Distribution}                                                                                     &
-        \textbf{Asymmetric \& Bottlenecked:} Central PS nodes experience high ingress/egress saturation as worker counts scale.     &
-        \textbf{Uniform \& Symmetric:} All worker nodes contribute equal link bandwidth, eliminating single-node network hotspots.                                                                                                                          \\
-        \midrule
-        \textbf{Topology Scalability}                                                                                               &
-        \textbf{Sub-linear Scaling ($O(K)$ Network Overhead):} Asymmetrical traffic causes scaling stalls past hundreds of workers. &
-        \textbf{Near-Linear Scaling ($O(1)$ Total Data Transferred per Node):} Ring collectives scale to tens of thousands of GPUs.                                                                                                                         \\
-        \midrule
-        \textbf{Fault Tolerance Protocols}                                                                                          &
-        \textbf{Centralized Checkpointing:} State persistence managed at parameter servers; workers are stateless.                  &
-        \textbf{Distributed State Recovery:} All ranks maintain sharded states; failure requires global consensus or ring re-configuration.                                                                                                                 \\
-        \midrule
-        \textbf{Hardware Interconnect Affinity}                                                                                     &
-        Optimized for commodity client-server Ethernet topologies.                                                                  &
-        Optimized for high-speed peer-to-peer fabrics (NVLink, NVSwitch, InfiniBand Fat-Trees)~\cite{duan2024efficienttraininglargelanguage, ZENG2025100174}.                                                                                               \\
-        \bottomrule
-    \end{tabularx}
-\end{table}
-
-\subsection{Mathematical \& Functional Formalization of Collective Primitives}\label{subsec:mathematical-functional-formalization-of-collective-primitives}
-
-Collective communication algorithms serve as the mathematical building blocks of distributed training. The six core operational primitives are defined as follows:
-
-\begin{enumerate}
-    \item \textbf{\texttt{Broadcast}:} A designated root rank distributes an input matrix $M$ to all $P$ participating ranks in the communicator domain.
-    \item \textbf{\texttt{Scatter}:} A root rank partitions an input matrix $M$ into $P$ equal tensor chunks $M_0, M_1, \dots, M_{P-1}$ and dispatches chunk $M_i$ to rank $i$.
-    \item \textbf{\texttt{Reduce}:} Combines local tensors $M_i$ across all $P$ ranks via an associative reduction operator (e.g., summation $\sum$) and places the final reduced matrix onto a single designated destination rank.
-    \item \textbf{\texttt{AllGather}:} Collects local tensor chunks $M_i$ from all $P$ ranks and concatenates them in rank order, producing an identical unified global matrix $\mathbf{M} = [M_0, M_1, \dots, M_{P-1}]$ across all participating ranks.
-    \item \textbf{\texttt{ReduceScatter}:} Applies an element-wise associative reduction (e.g., summation) across equal tensor chunks held across all ranks, scattering the resulting reduced chunk $i$ to rank $i$.
-    \item \textbf{\texttt{AllReduce}:} Performs an element-wise reduction of tensors across all $P$ ranks and distributes the final identical output tensor to all participating ranks.
-\end{enumerate}
-
-\paragraph{Composite Algebraic Proof of Equivalence.}
-Ring-based collective algorithms execute \texttt{AllReduce} by decomposing the collective into two sequential operational phases: a \texttt{ReduceScatter} phase followed by an \texttt{AllGather} phase. Algebraically:
-\begin{equation}
-    \text{AllReduce}(M) \equiv \text{AllGather}(\text{ReduceScatter}(M))
-\end{equation}
+\subsection{Mathematical Formalization of Collective Primitives}\label{subsec:mathematical-functional-formalization-of-collective-primitives}
+Six foundational collective primitives govern multi-node tensor coordination:
+(1)~\textbf{\texttt{Broadcast}}: a designated root rank distributes tensor $M$ to all $P$ participating ranks;
+(2)~\textbf{\texttt{Scatter}}: root partitions $M$ into $P$ equal chunks $M_0, \dots, M_{P-1}$ and sends chunk $M_i$ to rank $i$;
+(3)~\textbf{\texttt{Reduce}}: combines local tensors $M_i$ across all ranks via an associative operator (e.g., $\sum$) onto a single destination rank;
+(4)~\textbf{\texttt{AllGather}}: collects chunks $M_i$ from all ranks and concatenates them in rank order, producing unified matrix $\mathbf{M} = [M_0, \dots, M_{P-1}]$ across all ranks;
+(5)~\textbf{\texttt{ReduceScatter}}: applies element-wise associative reduction across equal chunks, scattering reduced chunk $i$ to rank $i$; and
+(6)~\textbf{\texttt{AllReduce}}: performs element-wise reduction across all ranks and delivers the identical aggregated output to all ranks. Algebraically, ring-based collectives decompose as $\text{AllReduce}(M) \equiv \text{AllGather}(\text{ReduceScatter}(M))$.
 
 \subsection{Analytical Mechanics \& Strong Scaling Limits of Ring AllReduce}\label{subsec:analytical-mechanics-strong-scaling-limits-of-ring-allreduce}
-
-In a logical ring network of $N$ participating accelerator nodes, a tensor matrix $M$ of total size $S$ bytes is partitioned into $N$ equal chunks. Ring \texttt{AllReduce} executes across two distinct operational phases:
-
-\begin{enumerate}
-    \item \textbf{\texttt{ReduceScatter} Phase:} Each node sends its local chunk to its downstream ring neighbor while simultaneously receiving from its upstream neighbor, accumulating reduced values over $N - 1$ step iterations.
-    \item \textbf{\texttt{AllGather} Phase:} The fully reduced chunks are propagated around the ring over $N - 1$ step iterations until all nodes possess the unified updated matrix.
-\end{enumerate}
-
-The total operational execution time $T_{\text{ring}}$ across network latency $\alpha$ (seconds) and link bandwidth $\beta$ (bytes/second) is derived as:
+In a logical ring of $N$ nodes, a tensor matrix $M$ of size $S$ bytes is partitioned into $N$ equal chunks. Ring \texttt{AllReduce} executes in two phases: (1) a \texttt{ReduceScatter} phase where each node sends and receives chunks around the ring over $N-1$ steps, and (2) an \texttt{AllGather} phase propagating fully reduced chunks over $N-1$ steps. Total operational execution time across network latency $\alpha$ (seconds) and link bandwidth $\beta$ (bytes/sec) is derived as:
 \begin{equation}
-    T_{\text{ring}} = 2(N - 1) \cdot \alpha + 2 \cdot \left( \frac{N - 1}{N} \right) \cdot \frac{S}{\beta}
+    T_{\text{ring}} = 2(N - 1)\alpha + 2\left(\frac{N - 1}{N}\right)\frac{S}{\beta} \xrightarrow[N \to \infty]{} \frac{2S}{\beta} + O(N\alpha)
 \end{equation}
-
-\paragraph{Strong Scaling Limit Analysis.}
-Evaluating the theoretical limit of transfer time as node count $N$ expands to large cluster sizes ($N \to \infty$):
-\begin{equation}
-    \lim_{N \to \infty} \left( 2 \cdot \frac{N - 1}{N} \cdot \frac{S}{\beta} \right) = \frac{2S}{\beta}
-\end{equation}
-The total data volume transferred across physical network links approaches a constant upper bound of $2S$ bytes, making bandwidth requirements independent of node count $N$. However, the network latency overhead term $2(N - 1)\alpha$ scales \textbf{linearly} with rank count $N$. As cluster scales expand into tens of thousands of GPUs, latency overhead ($\alpha$) dominates execution time, establishing a fundamental strong scaling limit for synchronous ring collectives.
+As node count $N \to \infty$, transfer data volume approaches a constant upper bound of $2S$ bytes, making bandwidth requirements independent of $N$. However, the network latency overhead $2(N-1)\alpha$ scales \textbf{linearly} with rank count $N$. In clusters exceeding 10,000 GPUs, latency overhead ($\alpha$) dominates execution time, establishing a fundamental strong scaling limit for synchronous ring collectives.
 
 \subsection{Synchronization Models, Staleness, and Stragglers}
 \label{subsec:synchronization-models-staleness-and-stragglers}
-
 Distributed optimization frameworks rely on distinct synchronization regimes to balance mathematical convergence stability against cluster throughput efficiency:
-
-\paragraph{Synchronous Execution (BSP).}
-Bulk Synchronous Parallelism (BSP) enforces strict global synchronization barriers at every iteration step. All worker ranks compute local gradients, participate in collective aggregation, and update parameters simultaneously. While BSP guarantees exact mathematical convergence, cluster throughput is bounded by tail latency stragglers (i.e., the single slowest accelerator stalls all participating hardware).
-
-\paragraph{Asynchronous and Stale Execution (ASP \& SSP).}
-\begin{itemize}
-    \item \textbf{Asynchronous Parallel Control (ASP):} Eliminates global synchronization barriers entirely; workers update shared or sharded parameters using stale local gradients ($\mathbf{g}_{t-\tau}$) evaluated over older parameter generations. ASP eliminates idle barrier stalls but risks gradient divergence and accuracy loss due to unchecked staleness ($\tau$).
-    \item \textbf{Stale Synchronous Parallelism (SSP):} Enforces a bounded staleness threshold $\tau_{\max}$. Workers proceed asynchronously provided the iteration gap between the fastest and slowest rank does not exceed $\tau_{\max}$; if the bound is breached, the fast worker stalls at a barrier until stragglers catch up.
-\end{itemize}
-
-\paragraph{Straggler Impact \& Fault Recovery.}
-Synchronous models require global checkpoint restoration upon failure, incurring high storage I/O overhead to reload state tensors across thousands of nodes. Asynchronous paradigms offer greater resilience by allowing workers to rejoin execution dynamically, though at the expense of potential loss in numerical convergence stability.
-
+(1)~\textbf{Bulk Synchronous Parallelism (BSP)} enforces strict global synchronization barriers at every iteration step; while guaranteeing exact mathematical convergence, cluster throughput is bounded by tail-latency stragglers.
+(2)~\textbf{Asynchronous Parallel Control (ASP)} eliminates barriers entirely, allowing workers to update shared parameters using stale local gradients ($\mathbf{g}_{t-\tau}$); this eliminates idle barrier stalls but risks gradient divergence.
+(3)~\textbf{Stale Synchronous Parallelism (SSP)} enforces a bounded staleness threshold $\tau_{\max}$, allowing asynchronous execution only while the iteration gap between the fastest and slowest rank does not exceed $\tau_{\max}$.
+(4)~\textbf{Straggler Impact \& Fault Recovery}: Synchronous models require global checkpoint restoration upon failure, incurring high storage I/O overhead to reload state tensors across thousands of nodes, whereas asynchronous paradigms offer greater fault resilience at the expense of convergence noise.
 
 \subsection{Overlap Scheduling, Gradient Bucketing, and Accumulation}
 \label{subsec:overlap-scheduling-gradient-bucketing-and-accumulation}
-
 To hide communication latency behind compute execution, modern frameworks implement fine-grained memory and stream scheduling mechanisms:
-
-\begin{itemize}
-    \item \textbf{CUDA Stream Pipelining:} Non-overlapped serial execution runs compute kernels and collective communications sequentially within a single CUDA stream. Overlapped execution utilizes asynchronous CUDA streams, launching network transfers (e.g., NCCL \texttt{ReduceScatter}) concurrently with backward matrix operations for preceding layers.
-    \item \textbf{Gradient Bucketing:} Dispatching network transfers for individual layer weight tensors incurs high per-message latency overhead ($\alpha$). Frameworks pack individual layer gradients into contiguous memory buffers (``buckets'') of predefined sizes (e.g., 25\,MB to 100\,MB), triggering collective communications only when a bucket fills to maximize network bandwidth saturation ($\beta$).
-    \item \textbf{Gradient Accumulation:} To support massive global batch sizes without encountering HBM out-of-memory (OOM) errors, local execution loops over $V$ sequential microbatches, accumulating gradients locally in memory before executing a global synchronization step.
-\end{itemize}
+(1)~\textbf{CUDA Stream Pipelining}: Overlapped execution utilizes asynchronous CUDA streams, launching network transfers (e.g., NCCL \texttt{ReduceScatter}) concurrently with backward matrix operations for preceding layers.
+(2)~\textbf{Gradient Bucketing}: Dispatching network transfers for individual layer weight tensors incurs high per-message latency overhead ($\alpha$); frameworks pack layer gradients into contiguous memory buffers (e.g., 25\,MB to 100\,MB) to saturate network bandwidth ($\beta$).
+(3)~\textbf{Gradient Accumulation}: To support massive global batch sizes without encountering HBM out-of-memory (OOM) errors, local execution loops over $V$ sequential microbatches, accumulating gradients locally in memory before executing a global synchronization step.
 
 This taxonomy provides the analytical foundation for evaluating specialized execution frameworks such as PGCS and Mist in Section~\ref{sec:methodologies}.
 
@@ -457,28 +196,19 @@ This taxonomy provides the analytical foundation for evaluating specialized exec
 \subsection{Parallel Gradient Computation and Synchronization (PGCS)}
 \label{subsec:pgcs}
 
-Training foundation models across geographically distributed datacenters requires traversing Wide Area Networks (WANs) characterized by limited link bandwidth, asymmetric capacities, high propagation delays, and cross-site compute heterogeneity~\cite{ParallelGradientComputationandSynchronization}.
+Training foundation models across geographically distributed datacenters requires traversing Wide Area Networks (WANs) characterized by limited link bandwidth, asymmetric capacities, high propagation delays, and cross-site compute heterogeneity~\cite{ParallelGradientComputationandSynchronization}. PGCS introduces a specialized distributed execution model engineered for cross-datacenter WAN environments centered on four key innovations:
 
-\paragraph{Architectural Core \& WAN Mitigation Mechanics.}
-PGCS introduces a specialized distributed execution model engineered for cross-datacenter WAN environments:
-\begin{itemize}
-    \item \textbf{Alternating Expert Execution Schedule:} Initializes multiple structurally identical domain-specific expert models (e.g., Science, Math, Coding) from a shared base LLM and alternates their execution---overlapping the local gradient computation of one expert model with the global WAN gradient synchronization and parameter distribution of another.
-    \item \textbf{Hierarchical Parameter Server / Worker Architecture:} Partitions GPUs within each datacenter (connected via a cost-effective Rail-only leaf-switch topology) into Worker Groups running hybrid intra-host TP and inter-host PP, and local Parameter Servers (PS) that aggregate intra-datacenter gradients before participating in cross-datacenter WAN collectives.
-    \item \textbf{Bisection + Linear Programming (BLP) Spanning-Tree Algorithm:} Minimizes global WAN synchronization latency over arbitrary inter-datacenter topologies by combining bisection search on target synchronization latency with linear programming to allocate gradient chunk sizes and per-link bandwidth across multiple directed spanning trees~\cite{ParallelGradientComputationandSynchronization}.
-\end{itemize}
-
-\paragraph{PGCS Core Innovations.}
-\begin{enumerate}
-    \item \textbf{Two-Stage Hierarchical Gradient Synchronization:} Decouples fast intra-datacenter gradient reduction ($T_l$) over local leaf switches from inter-datacenter WAN reduction and broadcast ($T_g$), preventing cross-WAN delays from stalling local accelerator execution.
-    \item \textbf{Heterogeneity-Aware Local Batch Allocation:} Scales local mini-batch sizes proportionally to each datacenter's compute capacity so heterogeneous sites finish local gradient computations concurrently at every synchronization step.
-    \item \textbf{Zero-Overhead Expert Switching:} Enforces uniform architecture across expert models so switching between experts requires only in-place parameter buffer replacement without reloading model graphs or reallocating GPU memory~\cite{ParallelGradientComputationandSynchronization}.
-\end{enumerate}
+(1)~\textbf{Alternating Expert Execution Schedule}: PGCS initializes multiple structurally identical domain-specific expert models (e.g., Science, Math, Coding) from a shared base LLM and alternates their execution---overlapping the local gradient computation of one expert model with the global WAN gradient synchronization and parameter distribution of another.
+(2)~\textbf{Two-Stage Hierarchical PS/Worker Architecture}: GPUs within each datacenter (connected via a Rail-only leaf-switch topology) are partitioned into Worker Groups running hybrid intra-host TP and inter-host PP, and local Parameter Servers (PS). Fast intra-datacenter gradient reduction ($T_l$) over local switches is decoupled from inter-datacenter WAN reduction and broadcast ($T_g$), preventing cross-WAN delays from stalling local accelerators.
+(3)~\textbf{Bisection + Linear Programming (BLP) Spanning Trees}: To minimize global WAN synchronization latency over arbitrary topologies, PGCS combines bisection search with linear programming to optimize gradient chunk sizes and per-link bandwidth across multiple directed spanning trees~\cite{ParallelGradientComputationandSynchronization}.
+(4)~\textbf{Heterogeneity-Aware Local Batch Allocation}: Local mini-batch sizes are scaled proportionally to each datacenter's compute capacity, ensuring heterogeneous sites finish local gradient computations concurrently before synchronization barriers, while uniform model architectures enable zero-overhead parameter buffer swapping without graph re-allocation.
 
 \begin{table}[htbp]
     \centering
+    \small
     \caption{PGCS Benchmark Summary \& Synchronization Speedups (Li et al., 2026)}
     \label{tab:pgcs_benchmarks}
-    \renewcommand{\arraystretch}{1.35}
+    \renewcommand{\arraystretch}{1.15}
     \begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}p{0.23\textwidth} >{\raggedright\arraybackslash}p{0.23\textwidth} >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X}
         \toprule
         \textbf{System Benchmark Context}                                                                                      & \textbf{Baseline Topology} & \textbf{Achieved Latency / Time Reduction} & \textbf{Throughput / Speedup Metric} \\
@@ -502,63 +232,44 @@ PGCS introduces a specialized distributed execution model engineered for cross-d
 Existing automatic parallelization frameworks (e.g., Alpa, Aceso) tune execution configurations over restricted search spaces: they optimize parallelization parameters using fixed memory heuristics, fail to exploit fine-grained computation-communication overlap beyond basic gradient \texttt{AllReduce}, or assume uniform microbatch execution times within pipeline stages. Mist~\cite{Zhu_2025} addresses these limitations by co-optimizing ZeRO state sharding, activation checkpointing, and fractional CPU memory offloading alongside multi-dimensional parallelism.
 
 \paragraph{The Three Core Architectural Contributions of Mist.}
-\begin{enumerate}
-    \item \textbf{Fine-Grained Overlap-Centric 4-Stream Execution Schedule:} Mist orchestrates hardware execution across four concurrent CUDA streams: \textit{Compute Stream} (executes forward/backward GPU kernels), \textit{NCCL Stream} (handles GPU-to-GPU parameter \texttt{AllGather}s, gradient \texttt{ReduceScatter}s, and P2P transfers), \textit{D2H Stream} (offloads inactive activations, gradients, parameters, and optimizer states from GPU to host CPU RAM via asynchronous PCIe Direct Memory Access), and \textit{H2D Stream} (prefetches required state tensors from host CPU RAM back to GPU HBM prior to kernel consumption). Activation tensors are pushed to CPU memory during the forward pass and pulled back prior to backward execution, hiding PCIe latency behind Tensor Core matrix multiplications. Additionally, Mist decouples monolithic mixed-precision optimizer updates into per-layer steps repositioned immediately before each layer's first forward pass to eliminate peak memory spikes and redundant state rematerialization.
-    \item \textbf{Symbolic-Based Efficient Performance Analysis:} Traditional auto-tuners run concrete simulations for every candidate configuration, incurring prohibitive search overheads (e.g., $\sim$6\,s per simulation). Mist replaces repeated physical simulations with a single symbolic tracing pass using PyTorch meta-devices and fake tensors. Meta-devices trace operations by propagating symbolic tensor dimensions without allocating physical High Bandwidth Memory (HBM). Mist builds closed-form symbolic expressions for peak memory and latency and models concurrent execution via a profiled 4-operator interference model, achieving precise predictions (\textbf{1.79\% mean runtime error}, \textbf{2.10\% mean peak memory error}) while evaluating candidate plans over $10^5\times$ faster via batched value substitution.
-    \item \textbf{Imbalance-Aware Hierarchical Auto-Tuner:} Mist decouples auto-tuning into intra-stage dual-objective optimization and inter-stage Mixed Integer Linear Programming (MILP) connected via Pareto frontier sampling. It explicitly models inter-microbatch execution variability, accounting for the reality that the first and last boundary microbatches incur extra parameter \texttt{AllGather}, gradient \texttt{ReduceScatter}, and offloading costs compared to stable intermediate microbatches.
-\end{enumerate}
+(1)~\textbf{Fine-Grained 4-Stream Execution Schedule}: Mist orchestrates execution across four concurrent CUDA streams: \textit{Compute} (forward/backward kernels), \textit{NCCL} (\texttt{AllGather}, \texttt{ReduceScatter}, P2P), \textit{D2H} (asynchronously offloads inactive activations, weights, and optimizer states to host RAM via PCIe DMA), and \textit{H2D} (prefetches tensors back to HBM before kernel execution). Activations are pushed to CPU during forward execution and prefetched before backpropagation, hiding transfer delays behind compute. Furthermore, monolithic optimizer updates are split into per-layer steps executed before each layer's forward pass, eliminating peak memory spikes.
+(2)~\textbf{Symbolic-Based Performance Analysis}: Replacing slow physical cluster simulations ($\sim$6\,s per trial), Mist executes a single symbolic tracing pass using PyTorch meta-devices and fake tensors without allocating physical HBM. Closed-form symbolic expressions for memory and latency combined with a 4-operator interference model achieve high fidelity (\textbf{1.79\% runtime error}, \textbf{2.10\% peak memory error}) while exploring the candidate space over $10^5\times$ faster.
+(3)~\textbf{Imbalance-Aware Hierarchical Auto-Tuner}: Mist decouples optimization into intra-stage dual-objective tuning and inter-stage Mixed Integer Linear Programming (MILP) connected via Pareto frontier sampling, explicitly capturing execution variability between boundary microbatches ($i_c$) and stable intermediate microbatches ($h_c$).
 
 \paragraph{Mathematical Formulations of Mist Auto-Tuning.}
-Mist formulates the \textbf{Inter-Stage MILP Optimization Problem} across $L$ pipeline stages and $V$ microbatches to determine pipeline layer partitioning and device assignment:
+Mist formulates an \textbf{Inter-Stage MILP} across $L$ pipeline stages and $V$ microbatches to determine layer partitioning and GPU mesh $(g_c, m_c)$ against stable latency $h_c$, checkpoint count $k_c$, and boundary delta latency $i_c$:
 \begin{equation}
     \min_{1 \le c \le L, \, k_c, \, (g_c, m_c)} \left\{ (V - 1) \cdot \max_{1 \le c \le L}\{h_c\} + \sum_{c=1}^{L} h_c + \max_{1 \le c \le L} \left( i_c - \sum_{1 \le u < c} h_u \right) \right\}
 \end{equation}
-where $h_c$ represents the stable microbatch execution latency of stage $c$, $i_c$ represents the delta execution latency of the first and last boundary microbatches relative to $h_c$, $k_c$ denotes the count of checkpointed layers in stage $c$, and $(g_c, m_c)$ denotes the assigned GPU mesh and memory configuration.
-
-The \textbf{Intra-Stage Dual-Objective Optimization Problem} optimizes intra-stage parallelism, state sharding, and memory offloading configurations across candidate strategy tuple $l$ (parallelism $DP, TP, PP$), $u$ (ZeRO sharding level), and $r$ (offloading ratios):
+Coupled with an \textbf{Intra-Stage Dual-Objective} problem optimizing candidate strategy tuple $l$ ($DP, TP, PP$), ZeRO level $u$, and offload ratio $r$ via Pareto sampling parameter $t \in [0, 1]$:
 \begin{equation}
     \min_{l, u, r} \left[ t \cdot V \cdot h_{l, u, r} + (1 - t) \cdot i_{l, u, r} \right] \quad \text{s.t. } \text{Mem}_{\text{peak}}(l, u, r) \le \text{Mem}_{\text{capacity}}
 \end{equation}
-where $t \in [0, 1]$ parameterizes uniform sampling across the intra-stage Pareto frontier, balancing cumulative stable microbatch throughput ($V \cdot h_{l,u,r}$) against boundary microbatch overhead ($i_{l,u,r}$).
 
 \begin{table}[htbp]
     \centering
+    \small
     \caption{Mist Speedup \& Performance Validation with FlashAttention Enabled (Zhu et al., 2025)}
     \label{tab:mist_benchmarks}
-    \renewcommand{\arraystretch}{1.35}
-    \begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}p{0.22\textwidth} >{\raggedright\arraybackslash}p{0.24\textwidth} >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X}
+    \renewcommand{\arraystretch}{1.15}
+    \begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}p{0.22\textwidth} >{\raggedright\arraybackslash}p{0.26\textwidth} >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X}
         \toprule
         \textbf{Model Family \& Size}                 & \textbf{Hardware \& Interconnect} & \textbf{Speedup vs. Megatron-LM} & \textbf{Speedup vs. Aceso} \\
         \midrule
         \textbf{GPT-3} (1.3B to 22B)                  &
-        Up to $32\times$ NVIDIA L4 GPUs (PCIe Gen3)   &
-        $1.22\times$ Average (Up to $1.32\times$ Max) &
-        $1.27\times$ Average (Up to $2.04\times$ Max)\textsuperscript{*}                                                                                  \\
-        \midrule
-        \textbf{GPT-3} (1.3B to 22B)                  &
-        Up to $32\times$ NVIDIA A100 GPUs (NVLink)    &
-        $1.20\times$ Average (Up to $1.32\times$ Max) &
-        $1.15\times$ Average (Up to $1.26\times$ Max)\textsuperscript{*}                                                                                  \\
+        $32\times$ L4 (PCIe) / A100 (NVLink)          &
+        $1.22\times$ / $1.20\times$ Avg ($1.32\times$ Max) &
+        $1.27\times$ / $1.15\times$ Avg (Up to $2.04\times$ Max)\textsuperscript{*} \\
         \midrule
         \textbf{LLaMA-2} (1.3B to 22B)                &
-        Up to $32\times$ NVIDIA L4 GPUs (PCIe Gen3)   &
-        $1.42\times$ Average (Up to $1.59\times$ Max) &
-        N/A (Aceso lacks FlashAttention support)                                                                                                          \\
-        \midrule
-        \textbf{LLaMA-2} (1.3B to 22B)                &
-        Up to $32\times$ NVIDIA A100 GPUs (NVLink)    &
-        $1.48\times$ Average (Up to $1.73\times$ Max) &
-        N/A (Aceso lacks FlashAttention support)                                                                                                          \\
+        $32\times$ L4 (PCIe) / A100 (NVLink)          &
+        $1.42\times$ / $1.48\times$ Avg ($1.73\times$ Max) &
+        N/A (Aceso lacks FlashAttention support)      \\
         \midrule
         \textbf{Falcon} (1.3B to 22B)                 &
-        Up to $32\times$ NVIDIA L4 GPUs (PCIe Gen3)   &
-        $1.30\times$ Average (Up to $1.42\times$ Max) &
-        N/A (Aceso lacks FlashAttention support)                                                                                                          \\
-        \midrule
-        \textbf{Falcon} (1.3B to 22B)                 &
-        Up to $32\times$ NVIDIA A100 GPUs (NVLink)    &
-        $1.40\times$ Average (Up to $1.43\times$ Max) &
-        N/A (Aceso lacks FlashAttention support)                                                                                                          \\
+        $32\times$ L4 (PCIe) / A100 (NVLink)          &
+        $1.30\times$ / $1.40\times$ Avg ($1.43\times$ Max) &
+        N/A (Aceso lacks FlashAttention support)      \\
         \bottomrule
         \multicolumn{4}{l}{\footnotesize \textsuperscript{*}Aceso comparisons are evaluated on GPT-3 without FlashAttention (Section 6.2, Figure 12 of Zhu et al.).}
     \end{tabularx}
@@ -571,131 +282,77 @@ where $t \in [0, 1]$ parameterizes uniform sampling across the intra-stage Paret
 
 \subsection{Systemic Critique of PGCS}
 \label{subsec:critique_pgcs}
-
 While Parallel Gradient Computation and Synchronization (PGCS) provides a specialized architecture for cross-datacenter WAN training, several vulnerabilities emerge under production conditions:
-
-\begin{itemize}
-    \item \textbf{Vulnerability to Static Spanning Tree Degradation:} PGCS routes cross-datacenter gradients over static spanning trees. In production WAN environments subject to transient latency jitter, dynamic packet loss, or BGP route reconfigurations, static tree topologies suffer from head-of-line blocking stalls, severely degrading cluster throughput.
-    \item \textbf{Vulnerability to Asymmetric Link Throttling:} If a primary cross-DC interconnect link experiences bandwidth throttling or packet drop spikes, PGCS lacks real-time, topology-aware traffic rerouting, forcing high-speed nodes to stall at the barrier of the constrained WAN link.
-    \item \textbf{Architectural Homogeneity Requirements:} PGCS requires structural architectural homogeneity across distributed worker sites. This structural assumption breaks down on dynamic sparse Mixture-of-Experts (MoE) models (where token routing generates unpredictable layer compute loads) or heterogeneous accelerator clusters.
-\end{itemize}
+(1)~\textbf{Static Spanning Tree Degradation}: PGCS routes cross-datacenter gradients over static spanning trees. In production WAN environments subject to transient latency jitter, dynamic packet loss, or BGP route flaps, static tree topologies suffer from head-of-line blocking stalls that severely degrade cluster throughput.
+(2)~\textbf{Asymmetric Link Throttling}: If a primary cross-DC interconnect link experiences bandwidth throttling or packet drop spikes, PGCS lacks real-time, topology-aware traffic rerouting, forcing high-speed nodes to stall at the barrier of the constrained WAN link.
+(3)~\textbf{Architectural Homogeneity Requirements}: PGCS requires structural architectural homogeneity across distributed worker sites. This structural assumption breaks down on dynamic sparse Mixture-of-Experts (MoE) models (where token routing generates unpredictable layer compute loads) or heterogeneous accelerator clusters.
 
 \subsection{Systemic Critique of Mist}
 \label{subsec:critique_mist}
-
 While Mist achieves high performance across evaluated benchmarks, its performance analyzer relies on idealized hardware assumptions:
-
-\begin{itemize}
-    \item \textbf{Uniform Layer Execution Assumption Within Stages:} Mist's inter-stage solver assumes that all Transformer layers assigned to a pipeline stage exhibit identical execution latencies. This assumption breaks down in sparse MoE architectures (where token-to-expert routing introduces dynamic layer-wise execution variance) or hybrid Mamba-Transformer models.
-    \item \textbf{Unmodeled Microarchitectural Hardware Bottlenecks:} Mist models CPU-GPU memory offloading using empirical slowdown factors. However, it fails to model low-level hardware constraints, such as PCIe bus saturation during concurrent bidirectional D2H/H2D transfers, memory controller channel contention, NUMA node cross-talk, and thermal throttling.
-    \item \textbf{Dynamic Shape Inflexibility:} Mist constructs its symbolic computational graph around fixed sequence lengths ($S$) and batch sizes ($B$). Supporting workloads with dynamic sequence lengths requires re-running symbolic graph passes and re-solving the MILP execution plan, introducing auto-tuning overhead during training.
-\end{itemize}
+(1)~\textbf{Uniform Layer Execution Assumption Within Stages}: Mist's inter-stage solver assumes that all Transformer layers assigned to a pipeline stage exhibit identical execution latencies. This assumption breaks down in sparse MoE architectures (where token-to-expert routing introduces dynamic layer-wise execution variance) or hybrid Mamba-Transformer models.
+(2)~\textbf{Unmodeled Microarchitectural Hardware Bottlenecks}: Mist models CPU-GPU memory offloading using empirical slowdown factors, failing to model low-level hardware constraints such as PCIe bus saturation during concurrent bidirectional D2H/H2D transfers, memory controller channel contention, NUMA node cross-talk, and thermal throttling.
+(3)~\textbf{Dynamic Shape Inflexibility}: Mist constructs its symbolic computational graph around fixed sequence lengths ($S$) and batch sizes ($B$). Supporting workloads with dynamic sequence lengths requires re-running symbolic graph passes and re-solving the MILP execution plan, introducing auto-tuning overhead during training.
 
 \subsection{Scalability Barriers at Industrial Scale}
 \label{subsec:scalability_barriers}
+When scaling training systems past 10,000 GPUs, structural scalability barriers emerge:
 
-When scaling training systems past 10,000 GPUs, structural scalability barriers emerge.
+\textbf{Straggler Amplification Dynamics.} In synchronous Bulk Synchronous Parallelism (BSP), iteration wall-clock time is governed by the maximum latency of the slowest rank: $T_{\text{iter}} = \max_{i \in \{1, \dots, K\}} (t_i^{\text{compute}} + t_i^{\text{comm}})$. As rank counts scale ($K > 10{,}000$), the probability that at least one device experiences a transient delay (thermal throttling, OS jitter, PCIe retries) approaches $1$, causing $p_{99.9}$ tail latency to degrade cluster throughput exponentially.
 
-\paragraph{Straggler Amplification Dynamics.}
-In synchronous Bulk Synchronous Parallelism (BSP), iteration wall-clock time $T_{\text{iter}}$ is governed by the maximum execution latency across all $K$ participating ranks:
+\textbf{Formal Mathematical Derivation of the $1.5\times$ ZeRO-3 Communication Penalty.} While ZeRO-3 eliminates state redundancy by sharding parameters, gradients, and optimizer states across $DP$ ranks~\cite{Zhu_2025, ZENG2025100174}, reconstructing parameters on demand introduces a severe communication volume penalty over standard Data Parallelism (DP). Let $|W|$ denote the model parameter footprint in bytes. In standard DP, gradients are synchronized during backpropagation via \texttt{AllReduce}, transferring $\Phi_{\text{DP}} = 2 \cdot (\frac{DP - 1}{DP}) \cdot |W| \approx 2|W|$ bytes per rank. In contrast, ZeRO-3 requires three distinct collective transfers per iteration: (1) forward parameter \texttt{AllGather} ($\sim |W|$ bytes), (2) backward parameter reconstruction \texttt{AllGather} ($\sim |W|$ bytes), and (3) backward gradient \texttt{ReduceScatter} ($\sim |W|$ bytes)~\cite{ZENG2025100174}. Summing these yields:
 \begin{equation}
-    T_{\text{iter}} = \max_{i \in \{1, \dots, K\}} \left( t_i^{\text{compute}} + t_i^{\text{comm}} \right)
+    \Phi_{\text{ZeRO-3}} = 3\left(\frac{DP - 1}{DP}\right)|W| \approx 3|W| \implies \frac{\Phi_{\text{ZeRO-3}}}{\Phi_{\text{DP}}} = \frac{3|W|}{2|W|} = 1.5\times \label{eq:zero3_penalty}
 \end{equation}
-As rank counts scale ($K > 10{,}000$), the probability that at least one device experiences a transient delay (e.g., thermal throttling, OS jitter, PCIe bus retries) approaches $1$. Tail latency $p_{99.9}$ degrades average cluster throughput exponentially.
-
-\paragraph{Formal Mathematical Derivation of the $1.5\times$ ZeRO-3 Communication Overhead Penalty.}
-ZeRO-3 eliminates state redundancy by sharding parameters, gradients, and optimizer states across data-parallel ranks~\cite{Zhu_2025, ZENG2025100174}. However, retrieving parameters for forward and backward passes introduces a severe communication volume penalty over standard Data Parallelism~\cite{Zhu_2025, ZENG2025100174}.
-
-\paragraph{Mathematical Proof of ZeRO-3 Communication Penalty.}
-Let $|W|$ denote the total parameter footprint of the model in bytes.
-
-\begin{itemize}
-    \item \textbf{Standard Data Parallelism (DP) Communication Volume:} In standard DP, parameters are fully replicated across all workers~\cite{Zhu_2025, ZENG2025100174}. During backpropagation, computed gradients are aggregated across data-parallel ranks using an \texttt{AllReduce} operation (or a \texttt{ReduceScatter} followed by an \texttt{AllGather})~\cite{ZENG2025100174}. The total data volume transferred per rank across the network during backpropagation is:
-          \begin{equation}
-              \Phi_{\text{DP}} = 2 \cdot \left(\frac{DP - 1}{DP}\right) \cdot |W| \approx 2 \cdot |W| \text{ bytes}
-          \end{equation}
-    \item \textbf{ZeRO-3 Full State Sharding Communication Volume:} Under ZeRO-3, parameters are sharded across $DP$ ranks~\cite{ZENG2025100174}. Execution requires three distinct collective operations per iteration~\cite{ZENG2025100174}:
-          \begin{itemize}
-              \item \emph{Forward Pass:} Parameters must be gathered prior to layer computation via an \texttt{AllGather} operation~\cite{ZENG2025100174}:
-                    \[
-                        \Phi_{\text{ZeRO-3, Forward Param Gather}} = \left(\frac{DP - 1}{DP}\right) \cdot |W| \approx 1 \cdot |W| \text{ bytes}
-                    \]
-              \item \emph{Backward Pass Parameter Reconstruction:} Parameters must be re-gathered prior to backward layer computation via a second \texttt{AllGather} operation~\cite{ZENG2025100174}:
-                    \[
-                        \Phi_{\text{ZeRO-3, Backward Param Gather}} = \left(\frac{DP - 1}{DP}\right) \cdot |W| \approx 1 \cdot |W| \text{ bytes}
-                    \]
-              \item \emph{Backward Gradient Synchronization:} Gradients are sharded across ranks via a \texttt{ReduceScatter} operation~\cite{ZENG2025100174}:
-                    \[
-                        \Phi_{\text{ZeRO-3, Backward Grad ReduceScatter}} = \left(\frac{DP - 1}{DP}\right) \cdot |W| \approx 1 \cdot |W| \text{ bytes}
-                    \]
-          \end{itemize}
-\end{itemize}
-
-Summing these three operational phases yields the total ZeRO-3 communication volume per iteration:
-\begin{equation}
-    \Phi_{\text{ZeRO-3}} = 1 \cdot |W| + 1 \cdot |W| + 1 \cdot |W| = 3 \cdot |W| \text{ bytes}
-\end{equation}
-
-\begin{enumerate}
-    \item \textbf{Communication Volume Ratio:}
-          \begin{equation}
-              \text{Overhead Ratio} = \frac{\Phi_{\text{ZeRO-3}}}{\Phi_{\text{DP}}} = \frac{3 \cdot |W|}{2 \cdot |W|} = 1.5\times
-          \end{equation}
-\end{enumerate}
-
-This formal derivation proves that ZeRO-3 incurs an absolute \textbf{$1.5\times$ communication volume penalty} (transferring $3|W|$ bytes versus $2|W|$ bytes per iteration) over standard Data Parallelism, demonstrating that state sharding without overlap scheduling severely degrades throughput~\cite{Zhu_2025, ZENG2025100174}.
+This derivation proves that ZeRO-3 incurs an absolute \textbf{$1.5\times$ communication volume penalty} over standard DP, demonstrating that aggressive state sharding without fine-grained overlap scheduling severely degrades throughput~\cite{Zhu_2025, ZENG2025100174}.
 
 \subsection{Proposed Evaluation Framework}
 \label{subsec:evaluation_framework}
-
 Evaluating distributed LLM training frameworks requires going beyond simple raw sample throughput metrics. We propose a comprehensive evaluation framework spanning six core operational vectors:
 
 \begin{table}[htbp]
     \centering
+    \small
     \caption{Comprehensive Distributed Training Evaluation Framework}
     \label{tab:evaluation_framework}
-    \renewcommand{\arraystretch}{1.4}
+    \renewcommand{\arraystretch}{1.15}
     \begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}p{0.22\textwidth} >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}p{0.32\textwidth}}
         \toprule
         \textbf{Metric Vector}                                                                                                                   & \textbf{Mathematical Definition / Operational Formula} & \textbf{Strategic Evaluation Value} \\
         \midrule
         \textbf{Throughput (Tokens/sec)}                                                                                                         &
         $X = \frac{B \cdot S}{T_{\text{iter}}}$ where $B$ is global batch size, $S$ is sequence length, and $T_{\text{iter}}$ is iteration time. &
-        Measures total token processing capacity across the cluster.                                                                                                                                                                            \\
+        Measures total token throughput.                                                                                                                                                                            \\
         \midrule
         \textbf{Model FLOPs Utilization (MFU)}                                                                                                   &
         $\text{MFU} = \frac{\text{Achieved FLOPs/sec}}{\text{Theoretical Peak Hardware FLOPs/sec}}$                                              &
-        Quantifies realized computational efficiency relative to theoretical raw accelerator capacity.                                                                                                                                          \\
+        Realized hardware compute efficiency vs. theoretical peak.                                                                                                                                          \\
         \midrule
         \textbf{Scaling Efficiency Ratio}                                                                                                        &
         $E_{\text{scale}}(N) = \frac{\text{Throughput at } N \text{ Accelerators}}{N \times \text{Single-Device Throughput}}$                    &
-        Evaluates multi-node parallelization overheads and interconnect efficiency scaling.                                                                                                                                                     \\
+        Multi-node scaling and interconnect efficiency.                                                                                                                                                     \\
         \midrule
         \textbf{Tail Latency Ratio ($p_{99.9} / p_{50}$)}                                                                                        &
         $\text{TLR} = \frac{\text{99.9th Percentile Iteration Wall-Clock Time}}{\text{Median Iteration Wall-Clock Time}}$                        &
-        Quantifies straggler impact, OS jitter, and interconnect synchronization variance.                                                                                                                                                      \\
+        Quantifies straggler delay and synchronization variance.                                                                                                                                                      \\
         \midrule
         \textbf{Failure Recovery Overhead}                                                                                                       &
         $T_{\text{recovery}} = t_{\text{detect}} + t_{\text{re-init}} + t_{\text{checkpoint\_load}}$                                             &
-        Measures fault tolerance efficiency and cluster downtime per failure event.                                                                                                                                                             \\
+        Fault recovery efficiency and downtime per failure.                                                                                                                                                             \\
         \midrule
         \textbf{Time-to-Target-Loss}                                                                                                             &
         $T_{\text{loss}} = \int_{0}^{t_{\text{target}}} dt \quad \text{such that } \mathcal{L}(W) \le \mathcal{L}_{\text{target}}$               &
-        Captures real-world wall-clock time and cost required to reach target convergence.                                                                                                                                                      \\
+        Wall-clock time to reach target convergence.                                                                                                                                                      \\
         \bottomrule
     \end{tabularx}
 \end{table}
 
-These systemic critiques and multi-vector metrics directly illuminate the strategic conclusions synthesized in Section~\ref{sec:conclusion}.
+These systemic critiques and multi-vector metrics directly motivate our concluding synthesis.
 
 \section{Conclusion}
 \label{sec:conclusion}
 
-Scaling Large Language Model pretraining past the Memory-Compute Wall represents one of the most complex challenges in modern distributed systems engineering. As demonstrated throughout this survey, hardware expansion alone cannot yield high cluster utilization. Unoptimized parallelization strategies hit physical operational boundaries: pure Data Parallelism saturates HBM memory capacity, Tensor Parallelism saturates intra-node interconnect latencies, Pipeline Parallelism introduces idle execution bubbles, Sequence Parallelism encounters KV-cache transfer bottlenecks, and Expert Parallelism suffers from dynamic token routing imbalance.
-
-Overcoming these systemic constraints demands a holistic hardware-software co-design framework. Methodologies such as PGCS demonstrate that topology-aware, hierarchical execution scheduling can mitigate severe serialization delays over geographically distributed WAN links~\cite{ParallelGradientComputationandSynchronization}. Concurrently, memory-parallelism co-optimization systems like Mist highlight the transformative potential of symbolic performance modeling, fine-grained 4-stream execution scheduling, and imbalance-aware auto-tuning---unlocking substantial throughput gains across both PCIe and NVLink clusters without sacrificing mathematical model convergence~\cite{Zhu_2025}.
-
-Ultimately, pushing foundation model training infrastructure past current efficiency limits will depend on unified hardware-software co-design engines that automatically optimize 5D parallelism, state sharding, dynamic memory offloading, and dynamic overlap scheduling in direct alignment with underlying cluster interconnect topologies.
+Scaling Large Language Model pretraining past single-accelerator capacity bounds requires coordinating distributed memory and communication rather than simply adding raw compute. As this review demonstrates, unoptimized parallelization hits severe physical boundaries: data parallelism exhausts memory capacity, tensor parallelism saturates interconnect latency, and pipeline parallelism introduces idle bubbles. Overcoming these constraints demands a holistic hardware-software co-design approach. Emerging systems like PGCS and Mist show that aligning multi-dimensional parallelism, state sharding, and memory offloading directly with physical interconnect hierarchies unlocks substantial throughput gains. Future scaling will ultimately depend on adaptive, topology-aware coordination engines that guarantee fault recovery, overlap communication, and preserve strict computational fidelity.
 
 
 \bibliographystyle{IEEEtran}
