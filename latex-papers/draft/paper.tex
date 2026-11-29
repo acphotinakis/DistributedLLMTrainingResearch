@@ -84,12 +84,12 @@ The root causes of this stem from three primary systems-level execution bottlene
 \end{table}
 
 \subsection{Iterative Mechanics of LLM Training}
-Understanding distributed system overheads requires deconstructing low-level state updates within a single training iterattion of a Transformer-based LLM. Each iteration executes state transformations across three sequential operational phases:
+Understanding distributed system overheads requires deconstructing low-level state updates within a single training iteration of a Transformer-based LLM. Each iteration executes state transformations across three sequential operational phases:
 
 \begin{enumerate}
     \item \textbf{Forward Execution Phase}: Input token sequences are converted into dense embeddings and propagated through stacked Transformer layers. Each layer executes Multi-Head Attention (MHA) or Grouped-Query Attention (GQA) alongside Feed-Forward Networks (FFNs) or Mixture-of-Experts (MoE) projections. Intermediate activation tensors are evaluated and saved to HBM for use in backpropagation, terminating in a scalar cross-entropy loss computation.
     \item \textbf{Backpropagation Phase}: Gradients are derived in reverse topological order using the reverse-mode automatic differentiation chain rule. Stashed intermediate activations are consumed to compute weight gradients ($\nabla W$) and activation gradients ($\nabla A$) for upstream execution layers.
-    \item \textbf{Optimizer State Update Phase}: Parameter tensors are updated using stochastic optimization algorithms (i.e., AdamW). In mixed-precision types, the optimiar maintains primary parameter vectors $W$, first-moment estimates $m_t$, and second-moment variance estimates $v_t$ updated per step $t$: $W_{t+1} = W_t - \eta \cdot \frac{m_t}{\sqrt{v_t} + \epsilon}$  where  $\eta$ represents the learning rate schedule value and $\epsilon = 10^{-8}$ prevents numerical divergence.
+    \item \textbf{Optimizer State Update Phase}: Parameter tensors are updated using stochastic optimization algorithms (i.e., AdamW). In mixed-precision types, the optimizer maintains primary parameter vectors $W$, first-moment estimates $m_t$, and second-moment variance estimates $v_t$ updated per step $t$: $W_{t+1} = W_t - \eta \cdot \frac{m_t}{\sqrt{v_t} + \epsilon}$  where  $\eta$ represents the learning rate schedule value and $\epsilon = 10^{-8}$ prevents numerical divergence.
 \end{enumerate}
 
 \subsection{Distributed Coordination \& Gradient Aggregation Mechanics} \label{subsec:distributed_coordination}
@@ -168,7 +168,7 @@ This fundamental trade-off demonstrates why individual parallelism strategies fa
 To move past the Memory-Compute Wall, modern distributed frameworks partition model computation graphs along 5 axes ($DP \times TP \times PP \times SP \times EP$).
 
 \subsubsection{Data Parallelism (DP)}
-Data Parallelism replicates tensors across parallel worker ranks while splitting the global input batch. Gradients are aggredated globally via AllReduce or shared via zero-redundancy optimizer state partitioning prior to parameter updates.
+Data Parallelism replicates tensors across parallel worker ranks while splitting the global input batch. Gradients are aggregated globally via AllReduce or shared via zero-redundancy optimizer state partitioning prior to parameter updates.
 
 \subsubsection{Tensor Parallelism (TP)}
 Tensor Parallelism partitions intra-layer weight matrices within individual Transformer layers. For example, Megatron-LM column-parallel linear projections for Attention input $W_{QKV}$ / FFN gate projections, and row-parallel linear projections for Attention output $W_{O}$ / FFN down projections. TP partitions linear weight tensors across parallel Tensor Cores, requiring AllReduce or AllGather operations in both forward and backward passes for every Transformer layer. Due to high message frequency and strict latency sensitivity, TP is restricted to high-speed intra-node interconnects (e.g., NVLink/NVSwitch).
@@ -288,7 +288,7 @@ Because individual parallelism axes encounter physical execution boundaries at s
 \subsection{Parameter Server vs. Collective Communication Architectures}
 \label{subsec:parameter-server-vs-collective}
 
-As distributed training evolved from early deep learning implementations to modern GPU supercomputers, state coordination paradigms shifted from centralized parameter management to decentralized collective communication primitives[cite: 1, 2].
+As distributed training evolved from early deep learning implementations to modern GPU supercomputers, state coordination paradigms shifted from centralized parameter management to decentralized collective communication primitives~\cite{duan2024efficienttraininglargelanguage, ZENG2025100174}.
 
 \begin{table}[htbp]
     \centering
@@ -313,7 +313,7 @@ As distributed training evolved from early deep learning implementations to mode
         \midrule
         \textbf{Hardware Interconnect Affinity}                                                                                     &
         Optimized for commodity client-server Ethernet topologies.                                                                  &
-        Optimized for high-speed peer-to-peer fabrics (NVLink, NVSwitch, InfiniBand Fat-Trees).[cite: 1, 2]                                                                                                                                                 \\
+        Optimized for high-speed peer-to-peer fabrics (NVLink, NVSwitch, InfiniBand Fat-Trees)~\cite{duan2024efficienttraininglargelanguage, ZENG2025100174}.                                                                                             \\
         \bottomrule
     \end{tabularx}
 \end{table}
@@ -395,21 +395,21 @@ This taxonomy provides the analytical foundation for evaluating specialized exec
 \subsection{Parallel Gradient Computation and Synchronization (PGCS)}
 \label{subsec:pgcs}
 
-Training foundation models across geographically distributed datacenters requires traversing Wide Area Networks (WANs) characterized by limited link bandwidth, asymmetric capacities, high propagation delays, and cross-site compute heterogeneity[cite: 1].
+Training foundation models across geographically distributed datacenters requires traversing Wide Area Networks (WANs) characterized by limited link bandwidth, asymmetric capacities, high propagation delays, and cross-site compute heterogeneity~\cite{ParallelGradientComputationandSynchronization}.
 
 \paragraph{Architectural Core \& WAN Mitigation Mechanics.}
 PGCS introduces a specialized distributed execution model engineered for cross-datacenter WAN environments:
 \begin{itemize}
     \item \textbf{Alternating Expert Execution Schedule:} Initializes multiple structurally identical domain-specific expert models (e.g., Science, Math, Coding) from a shared base LLM and alternates their execution---overlapping the local gradient computation of one expert model with the global WAN gradient synchronization and parameter distribution of another.
     \item \textbf{Hierarchical Parameter Server / Worker Architecture:} Partitions GPUs within each datacenter (connected via a cost-effective Rail-only leaf-switch topology) into Worker Groups running hybrid intra-host TP and inter-host PP, and local Parameter Servers (PS) that aggregate intra-datacenter gradients before participating in cross-datacenter WAN collectives.
-    \item \textbf{Bisection + Linear Programming (BLP) Spanning-Tree Algorithm:} Minimizes global WAN synchronization latency over arbitrary inter-datacenter topologies by combining bisection search on target synchronization latency with linear programming to allocate gradient chunk sizes and per-link bandwidth across multiple directed spanning trees[cite: 1].
+    \item \textbf{Bisection + Linear Programming (BLP) Spanning-Tree Algorithm:} Minimizes global WAN synchronization latency over arbitrary inter-datacenter topologies by combining bisection search on target synchronization latency with linear programming to allocate gradient chunk sizes and per-link bandwidth across multiple directed spanning trees~\cite{ParallelGradientComputationandSynchronization}.
 \end{itemize}
 
 \paragraph{PGCS Core Innovations.}
 \begin{enumerate}
     \item \textbf{Two-Stage Hierarchical Gradient Synchronization:} Decouples fast intra-datacenter gradient reduction ($T_l$) over local leaf switches from inter-datacenter WAN reduction and broadcast ($T_g$), preventing cross-WAN delays from stalling local accelerator execution.
     \item \textbf{Heterogeneity-Aware Local Batch Allocation:} Scales local mini-batch sizes proportionally to each datacenter's compute capacity so heterogeneous sites finish local gradient computations concurrently at every synchronization step.
-    \item \textbf{Zero-Overhead Expert Switching:} Enforces uniform architecture across expert models so switching between experts requires only in-place parameter buffer replacement without reloading model graphs or reallocating GPU memory[cite: 1].
+    \item \textbf{Zero-Overhead Expert Switching:} Enforces uniform architecture across expert models so switching between experts requires only in-place parameter buffer replacement without reloading model graphs or reallocating GPU memory~\cite{ParallelGradientComputationandSynchronization}.
 \end{enumerate}
 
 \begin{table}[htbp]
@@ -429,7 +429,7 @@ PGCS introduces a specialized distributed execution model engineered for cross-d
         \textbf{Simulated 10T-Token Scale-Out Benchmark} (Batch size $10^7$ tokens)                                            &
         Arbitrary Multi-DC WAN Topology (500\,Gbps -- 1\,Tbps dynamic links)                                                   &
         Cuts total training time from 3,213 days (PS), 1,049 days (Ring), and 632 days (Tree) down to \textbf{435 days}.       &
-        \textbf{86.46\%} speedup over PS, \textbf{58.53\%} over Ring \texttt{AllReduce}, and \textbf{31.17\%} over Aggregation Tree[cite: 1].                                                                                                   \\
+        \textbf{86.46\%} speedup over PS, \textbf{58.53\%} over Ring \texttt{AllReduce}, and \textbf{31.17\%} over Aggregation Tree~\cite{ParallelGradientComputationandSynchronization}.                                                                                                   \\
         \bottomrule
     \end{tabularx}
 \end{table}
@@ -437,7 +437,7 @@ PGCS introduces a specialized distributed execution model engineered for cross-d
 \subsection{Mist: Memory-Parallelism Co-Optimization System}
 \label{subsec:mist}
 
-Existing automatic parallelization frameworks (e.g., Alpa, Aceso) tune execution configurations over restricted search spaces: they optimize parallelization parameters using fixed memory heuristics, fail to exploit fine-grained computation-communication overlap beyond basic gradient \texttt{AllReduce}, or assume uniform microbatch execution times within pipeline stages. Mist addresses these limitations by co-optimizing ZeRO state sharding, activation checkpointing, and fractional CPU memory offloading alongside multi-dimensional parallelism.
+Existing automatic parallelization frameworks (e.g., Alpa, Aceso) tune execution configurations over restricted search spaces: they optimize parallelization parameters using fixed memory heuristics, fail to exploit fine-grained computation-communication overlap beyond basic gradient \texttt{AllReduce}, or assume uniform microbatch execution times within pipeline stages. Mist~\cite{Zhu_2025} addresses these limitations by co-optimizing ZeRO state sharding, activation checkpointing, and fractional CPU memory offloading alongside multi-dimensional parallelism.
 
 \paragraph{The Three Core Architectural Contributions of Mist.}
 \begin{enumerate}
@@ -542,27 +542,27 @@ In synchronous Bulk Synchronous Parallelism (BSP), iteration wall-clock time $T_
 As rank counts scale ($K > 10{,}000$), the probability that at least one device experiences a transient delay (e.g., thermal throttling, OS jitter, PCIe bus retries) approaches $1$. Tail latency $p_{99.9}$ degrades average cluster throughput exponentially.
 
 \paragraph{Formal Mathematical Derivation of the $1.5\times$ ZeRO-3 Communication Overhead Penalty.}
-ZeRO-3 eliminates state redundancy by sharding parameters, gradients, and optimizer states across data-parallel ranks[cite: 2, 3]. However, retrieving parameters for forward and backward passes introduces a severe communication volume penalty over standard Data Parallelism[cite: 2, 3].
+ZeRO-3 eliminates state redundancy by sharding parameters, gradients, and optimizer states across data-parallel ranks~\cite{Zhu_2025, ZENG2025100174}. However, retrieving parameters for forward and backward passes introduces a severe communication volume penalty over standard Data Parallelism~\cite{Zhu_2025, ZENG2025100174}.
 
 \paragraph{Mathematical Proof of ZeRO-3 Communication Penalty.}
 Let $|W|$ denote the total parameter footprint of the model in bytes.
 
 \begin{itemize}
-    \item \textbf{Standard Data Parallelism (DP) Communication Volume:} In standard DP, parameters are fully replicated across all workers[cite: 2, 3]. During backpropagation, computed gradients are aggregated across data-parallel ranks using an \texttt{AllReduce} operation (or a \texttt{ReduceScatter} followed by an \texttt{AllGather})[cite: 3]. The total data volume transferred per rank across the network during backpropagation is:
+    \item \textbf{Standard Data Parallelism (DP) Communication Volume:} In standard DP, parameters are fully replicated across all workers~\cite{Zhu_2025, ZENG2025100174}. During backpropagation, computed gradients are aggregated across data-parallel ranks using an \texttt{AllReduce} operation (or a \texttt{ReduceScatter} followed by an \texttt{AllGather})~\cite{ZENG2025100174}. The total data volume transferred per rank across the network during backpropagation is:
           \begin{equation}
               \Phi_{\text{DP}} = 2 \cdot \left(\frac{DP - 1}{DP}\right) \cdot |W| \approx 2 \cdot |W| \text{ bytes}
           \end{equation}
-    \item \textbf{ZeRO-3 Full State Sharding Communication Volume:} Under ZeRO-3, parameters are sharded across $DP$ ranks[cite: 3]. Execution requires three distinct collective operations per iteration[cite: 3]:
+    \item \textbf{ZeRO-3 Full State Sharding Communication Volume:} Under ZeRO-3, parameters are sharded across $DP$ ranks~\cite{ZENG2025100174}. Execution requires three distinct collective operations per iteration~\cite{ZENG2025100174}:
           \begin{itemize}
-              \item \emph{Forward Pass:} Parameters must be gathered prior to layer computation via an \texttt{AllGather} operation[cite: 3]:
+              \item \emph{Forward Pass:} Parameters must be gathered prior to layer computation via an \texttt{AllGather} operation~\cite{ZENG2025100174}:
                     \[
                         \Phi_{\text{ZeRO-3, Forward Param Gather}} = \left(\frac{DP - 1}{DP}\right) \cdot |W| \approx 1 \cdot |W| \text{ bytes}
                     \]
-              \item \emph{Backward Pass Parameter Reconstruction:} Parameters must be re-gathered prior to backward layer computation via a second \texttt{AllGather} operation[cite: 3]:
+              \item \emph{Backward Pass Parameter Reconstruction:} Parameters must be re-gathered prior to backward layer computation via a second \texttt{AllGather} operation~\cite{ZENG2025100174}:
                     \[
                         \Phi_{\text{ZeRO-3, Backward Param Gather}} = \left(\frac{DP - 1}{DP}\right) \cdot |W| \approx 1 \cdot |W| \text{ bytes}
                     \]
-              \item \emph{Backward Pass Gradient Synchronization:} Computed gradients are sharded across ranks via a \texttt{ReduceScatter} operation[cite: 3]:
+              \item \emph{Backward Pass Gradient Synchronization:} Computed gradients are sharded across ranks via a \texttt{ReduceScatter} operation~\cite{ZENG2025100174}:
                     \[
                         \Phi_{\text{ZeRO-3, Backward Grad ReduceScatter}} = \left(\frac{DP - 1}{DP}\right) \cdot |W| \approx 1 \cdot |W| \text{ bytes}
                     \]
@@ -581,7 +581,7 @@ Summing these three operational phases yields the total ZeRO-3 communication vol
           \end{equation}
 \end{enumerate}
 
-This formal derivation proves that ZeRO-3 incurs an absolute \textbf{$1.5\times$ communication volume penalty} (transferring $3|W|$ bytes versus $2|W|$ bytes per iteration) over standard Data Parallelism, demonstrating that state sharding without overlap scheduling severely degrades throughput[cite: 3].
+This formal derivation proves that ZeRO-3 incurs an absolute \textbf{$1.5\times$ communication volume penalty} (transferring $3|W|$ bytes versus $2|W|$ bytes per iteration) over standard Data Parallelism, demonstrating that state sharding without overlap scheduling severely degrades throughput~\cite{Zhu_2025, ZENG2025100174}.
 
 \subsection{Proposed Evaluation Framework}
 \label{subsec:evaluation_framework}
@@ -631,7 +631,7 @@ These systemic critiques and multi-vector metrics directly illuminate the strate
 
 Scaling Large Language Model pretraining past the Memory-Compute Wall represents one of the most complex challenges in modern distributed systems engineering. As demonstrated throughout this survey, hardware expansion alone cannot yield high cluster utilization. Unoptimized parallelization strategies hit physical operational boundaries: pure Data Parallelism saturates HBM memory capacity, Tensor Parallelism saturates intra-node interconnect latencies, Pipeline Parallelism introduces idle execution bubbles, Sequence Parallelism encounters KV-cache transfer bottlenecks, and Expert Parallelism suffers from dynamic token routing imbalance.
 
-Overcoming these systemic constraints demands a holistic hardware-software co-design framework. Methodologies such as PGCS demonstrate that topology-aware, hierarchical execution scheduling can mitigate severe serialization delays over geographically distributed WAN links[cite: 1]. Concurrently, memory-parallelism co-optimization systems like Mist highlight the transformative potential of symbolic performance modeling, fine-grained 4-stream execution scheduling, and imbalance-aware auto-tuning---unlocking substantial throughput gains across both PCIe and NVLink clusters without sacrificing mathematical model convergence[cite: 2].
+Overcoming these systemic constraints demands a holistic hardware-software co-design framework. Methodologies such as PGCS demonstrate that topology-aware, hierarchical execution scheduling can mitigate severe serialization delays over geographically distributed WAN links~\cite{ParallelGradientComputationandSynchronization}. Concurrently, memory-parallelism co-optimization systems like Mist highlight the transformative potential of symbolic performance modeling, fine-grained 4-stream execution scheduling, and imbalance-aware auto-tuning---unlocking substantial throughput gains across both PCIe and NVLink clusters without sacrificing mathematical model convergence~\cite{Zhu_2025}.
 
 Ultimately, pushing foundation model training infrastructure past current efficiency limits will depend on unified hardware-software co-design engines that automatically optimize 5D parallelism, state sharding, dynamic memory offloading, and dynamic overlap scheduling in direct alignment with underlying cluster interconnect topologies.
 
