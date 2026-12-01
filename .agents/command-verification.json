@@ -1,0 +1,18 @@
+{
+  "verified_at": "2026-11-30T22:51:13Z",
+  "smoke_tested": false,
+  "commands": {
+    "cd latex-papers/draft && pdflatex -interaction=nonstopmode paper.tex": {
+      "exists": true
+    },
+    "cd latex-papers/draft && bibtex paper": {
+      "exists": true
+    },
+    "grep \"Overfull\" latex-papers/draft/paper.log \\": {
+      "exists": true
+    },
+    "grep \"Output written on\" latex-papers/draft/paper.log": {
+      "exists": true
+    }
+  }
+}

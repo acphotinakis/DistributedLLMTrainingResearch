@@ -13,3 +13,6 @@ paper.*
 *.fls
 *.fdb*
 *.gz
+
+.agents/
+.agents/**

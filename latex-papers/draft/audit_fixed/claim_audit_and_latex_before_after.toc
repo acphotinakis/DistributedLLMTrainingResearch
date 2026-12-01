@@ -1,0 +1,29 @@
+\contentsline {section}{\numberline {1}Scope, materials, and bottom line}{2}{section.1}%
+\contentsline {paragraph}{Overall assessment.}{2}{section*.2}%
+\contentsline {paragraph}{How to use this file.}{2}{section*.3}%
+\contentsline {section}{\numberline {2}Claim audit: findings and verdicts}{2}{section.2}%
+\contentsline {subsection}{\numberline {2.1}High-priority technical findings}{2}{subsection.2.1}%
+\contentsline {subsection}{\numberline {2.2}Systems claims that need qualification rather than deletion}{4}{subsection.2.2}%
+\contentsline {subsection}{\numberline {2.3}Benchmark, notation, and presentation findings}{5}{subsection.2.3}%
+\contentsline {section}{\numberline {3}Audit of the earlier review suggestions}{5}{section.3}%
+\contentsline {section}{\numberline {4}Before-and-after LaTeX patches}{7}{section.4}%
+\contentsline {subsection}{\numberline {4.1}1. Formal title (style; optional if the course requires the prefix)}{7}{subsection.4.1}%
+\contentsline {subsection}{\numberline {4.2}2. Correct AdamW update}{7}{subsection.4.2}%
+\contentsline {subsection}{\numberline {4.3}3. Define parameter count and de-conflict communication notation}{7}{subsection.4.3}%
+\contentsline {subsection}{\numberline {4.4}4. Correct local-batch notation and state the equivalence assumptions}{8}{subsection.4.4}%
+\contentsline {subsection}{\numberline {4.5}5. Qualify pipeline bubbles and activation-memory growth}{9}{subsection.4.5}%
+\contentsline {subsection}{\numberline {4.6}6. Fix tensor-, sequence-, and expert-parallel descriptions; add All-to-All}{9}{subsection.4.6}%
+\contentsline {subsection}{\numberline {4.7}7. Make ring AllReduce scaling claims per-rank and assumption-specific}{10}{subsection.4.7}%
+\contentsline {subsection}{\numberline {4.8}8. Replace the unsupported straggler ``exponential'' claim}{11}{subsection.4.8}%
+\contentsline {subsection}{\numberline {4.9}9. Fix the BSP/ASP/SSP convergence and recovery wording}{11}{subsection.4.9}%
+\contentsline {subsection}{\numberline {4.10}10. Separate PGCS model-architecture assumptions from hardware heterogeneity}{12}{subsection.4.10}%
+\contentsline {subsection}{\numberline {4.11}11. Recast PGCS WAN-tree weaknesses as questions unless the primary source proves them}{12}{subsection.4.11}%
+\contentsline {subsection}{\numberline {4.12}12. Correct the Mist auto-tuning equations and definitions}{13}{subsection.4.12}%
+\contentsline {subsection}{\numberline {4.13}13. Correct Mist's limitation statement and qualify its prediction-error figures}{14}{subsection.4.13}%
+\contentsline {subsection}{\numberline {4.14}14. Rename PGCS training-time reductions and report actual speedup ratios}{15}{subsection.4.14}%
+\contentsline {subsection}{\numberline {4.15}15. Qualify the ZeRO-3 communication-volume comparison}{15}{subsection.4.15}%
+\contentsline {subsection}{\numberline {4.16}16. Fix the evaluation definitions for scaling and time to target}{16}{subsection.4.16}%
+\contentsline {subsection}{\numberline {4.17}17. Improve the PGCS comparison and avoid overclaiming system limitations}{17}{subsection.4.17}%
+\contentsline {subsection}{\numberline {4.18}18. Targeted prose and consistency cleanups}{17}{subsection.4.18}%
+\contentsline {section}{\numberline {5}References checked for this audit}{19}{section.5}%
+\contentsline {section}{\numberline {6}Items to verify before final submission}{19}{section.6}%
