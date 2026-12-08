@@ -1,15 +1,13 @@
 @inproceedings{Zhu_2025,
   series     = {EuroSys '25},
   title      = {Mist: Efficient Distributed Training of Large Language Models via Memory-Parallelism Co-Optimization},
-  url        = {http://dx.doi.org/10.1145/3689031.3717461},
   doi        = {10.1145/3689031.3717461},
   booktitle  = {Proceedings of the Twentieth European Conference on Computer Systems},
   publisher  = {ACM},
   author     = {Zhu, Zhanda and Giannoula, Christina and Andoorveedu, Muralidhar and Su, Qidong and Mangalam, Karttikeya and Zheng, Bojian and Pekhimenko, Gennady},
   year       = {2025},
-  month      = Mar,
-  pages      = {1298--1316},
-  collection = {EuroSys '25}
+  month      = mar,
+  pages      = {1298--1316}
 }
 
 @misc{duan2024efficienttraininglargelanguage,
@@ -18,10 +16,8 @@
   year          = {2024},
   eprint        = {2407.20018},
   archiveprefix = {arXiv},
-  primaryclass  = {cs.DC},
-  url           = {https://arxiv.org/abs/2407.20018}
+  primaryclass  = {cs.DC}
 }
-
 
 @article{ZENG2025100174,
   title    = {Distributed training of large language models: A survey},
@@ -30,21 +26,70 @@
   pages    = {100174},
   year     = {2025},
   issn     = {2949-7191},
-  doi      = {https://doi.org/10.1016/j.nlp.2025.100174},
-  url      = {https://www.sciencedirect.com/science/article/pii/S2949719125000500},
-  author   = {Fanlong Zeng and Wensheng Gan and Yongheng Wang and Philip S. Yu},
-  keywords = {Big data, Distributed training, Large language models, Data parallelism, Pipeline parallelism},
-  abstract = {The emergence of large language models (LLMs) such as ChatGPT has opened up groundbreaking possibilities, enabling a wide range of applications in diverse fields, including healthcare, law, and education. A recent research report highlighted that the performance of these models is often closely tied to their parameter scale, raising a pressing question: how can we effectively train LLMs? This concern is at the forefront of many researchers’ minds. Currently, several distributed training frameworks, such as Megatron-LM and DeepSpeed, are widely used. In this paper, we provide a comprehensive overview of the current state of LLMs, beginning with an introduction to their development status. We then dig into the common parallel strategies employed in LLM distributed training, followed by an examination of the underlying technologies and frameworks that support these models. Next, we discuss the state-of-the-art optimization techniques used in LLMs. Finally, we summarize some key challenges and limitations of current LLM training methods and outline potential future directions for the development of LLMs.}
+  doi      = {10.1016/j.nlp.2025.100174},
+  author   = {Fanlong Zeng and Wensheng Gan and Yongheng Wang and Philip S. Yu}
 }
 
 @article{ParallelGradientComputationandSynchronization,
   author   = {Li, Hao and Jiang, Hao and Wu, Jing and Yang, Guiao and Zhang, Jian},
   journal  = {IEEE Transactions on Network Science and Engineering},
-  title    = {Parallel Gradient Computation and Synchronization: Enhancing the Efficiency of Distributed Training for LLMs},
+  title    = {Parallel Gradient Computation and Synchronization: Enhancing the Efficiency of Distributed Training for {LLMs}},
   year     = {2026},
   volume   = {13},
-  number   = {},
-  pages    = {1962-1976},
-  keywords = {Training;Data centers;Synchronization;Parallel processing;Bandwidth;Data models;Computational modeling;Merging;Computer architecture;Computational efficiency;Distributed training;gradient synchronization;large language models;expert models},
-  doi      = {https://10.1109/TNSE.2025.3607331}
+  pages    = {1962--1976},
+  doi      = {10.1109/TNSE.2025.3607331}
+}
+
+@inproceedings{loshchilov2019adamw,
+  title     = {Decoupled Weight Decay Regularization},
+  author    = {Ilya Loshchilov and Frank Hutter},
+  booktitle = {International Conference on Learning Representations (ICLR)},
+  year      = {2019}
+}
+
+@inproceedings{huang2019gpipe,
+  title     = {{GP}ipe: Efficient Training of Giant Neural Networks using Pipeline Parallelism},
+  author    = {Yanping Huang and Youlong Cheng and Ankur Bapna and Orhan Firat and Dehao Chen and Mia Chen and HyoukJoong Lee and Jiquan Ngiam and Quoc V. Le and Yonghui Wu and Zhifeng Chen},
+  booktitle = {Advances in Neural Information Processing Systems (NeurIPS)},
+  volume    = {32},
+  pages     = {103--112},
+  year      = {2019}
+}
+
+@inproceedings{rajbhandari2020zero,
+  title     = {{ZeRO}: Memory Optimizations Toward Training Trillion Parameter Models},
+  author    = {Samyam Rajbhandari and Jeff Rasley and Olatunji Ruwase and Yuxiong He},
+  booktitle = {SC20: International Conference for High Performance Computing, Networking, Storage and Analysis},
+  pages     = {1--16},
+  year      = {2020},
+  doi       = {10.1109/SC41405.2020.00024}
+}
+
+@inproceedings{narayanan2021megatron,
+  title     = {Efficient Large-Scale Language Model Training on {GPU} Clusters Using {Megatron-LM}},
+  author    = {Deepak Narayanan and Mohammad Shoeybi and Jared Casper and Patrick LeGresley and Mostofa Patwary and Vijay Korthikanti and Dmitri Vainbrand and Prethvi Kashinkunti and Julie Bernauer and Bryan Catanzaro and Amar Phanishayee and Matei Zaharia},
+  booktitle = {Proceedings of the International Conference for High Performance Computing, Networking, Storage and Analysis (SC21)},
+  doi       = {10.1145/3458817.3476209},
+  year      = {2021}
+}
+
+@article{dubey2024llama,
+  title   = {The {Llama} 3 Herd of Models},
+  author  = {Abhimanyu Dubey and others},
+  journal = {arXiv preprint arXiv:2407.21783},
+  year    = {2024}
+}
+
+@article{RingAttention,
+  title = {Ring Attention with Blockwise Transformers for Near-Infinite Context},
+  author = {Hao Liu and Matei Zaharia and Pieter Abbeel},
+  journal = {arXiv preprint arXiv:2310.01889},
+  year = {2023}
+}
+
+@article{DeepSpeedUlysses,
+  title = {{DeepSpeed Ulysses}: System Optimizations for Enabling Training of Extreme Long Sequence Transformer Models},
+  author = {Sam Ade Jacobs and Masahiro Tanaka and Chengming Zhang and Minjia Zhang and Shuaiwen Leon Song and Samyam Rajbhandari and Yuxiong He},
+  journal = {arXiv preprint arXiv:2309.14509},
+  year = {2023}
 }
